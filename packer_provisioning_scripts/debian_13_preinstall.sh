@@ -1,0 +1,119 @@
+#!/bin/bash -ex
+
+echo "$(date): ### Starting debian_13_preinstall.sh ###"
+
+# parsing command line options
+INSTALL_CODE_DEPLOY_AGENT=false
+INSTALL_EFS_UTILS=false
+USE_GRAVITON=false
+while [[ $# -gt 0 ]]; do
+    key="$1"
+    case $key in
+        --install-code-deploy-agent) INSTALL_CODE_DEPLOY_AGENT=true; shift ;;
+        --install-efs-utils) INSTALL_EFS_UTILS=true; shift ;;
+        --use-graviton) USE_GRAVITON=true; shift ;;
+        *) echo "Unknown option: $key"; exit 1 ;;
+    esac
+done
+
+if [ "$USE_GRAVITON" = true ]; then ARCH=arm64; else ARCH=amd64; fi
+
+# wait for cloud-init to be done, then keep the apt timers from racing us for the dpkg lock
+if [ ! "$IN_DOCKER" = true ]; then
+    # cloud-init 25.x exits 2 for "recoverable errors"; treat that as done
+    cloud-init status --wait || [ $? -eq 2 ]
+    systemctl stop apt-daily.timer apt-daily-upgrade.timer
+    # oneshot units report "activating" while running, so is-active would not wait
+    while systemctl show -p ActiveState --value apt-daily.service apt-daily-upgrade.service | grep -qx activating; do sleep 5; done
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+APT="apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+$APT update && $APT upgrade
+
+# helpful utilities. The Debian cloud AMI ships without rsyslog, cron and logrotate;
+# every pattern's CloudWatch config tails /var/log/syslog and /var/log/auth.log, and
+# several patterns install crontabs and logrotate configs.
+# Time sync: the AMI's systemd-timesyncd is used, pointed at the Amazon Time Sync Service.
+$APT install ca-certificates curl git gnupg jq lsb-release unzip vim wget zip xfsprogs \
+    rsyslog cron logrotate gettext-base python3-venv
+mkdir -p /etc/systemd/timesyncd.conf.d
+printf '[Time]\nNTP=169.254.169.123\n' > /etc/systemd/timesyncd.conf.d/50-aws.conf
+if [ ! "$IN_DOCKER" = true ]; then
+    systemctl enable rsyslog cron
+    systemctl restart systemd-timesyncd
+    timedatectl show-timesync -p ServerName || true   # log only
+fi
+
+# CloudFormation helper scripts (cfn-init, cfn-signal, ...) in a venv: Debian 13's
+# python is PEP 668 "externally managed". Symlinks keep bare `cfn-signal` calls working.
+python3 -m venv /opt/aws/cfn-bootstrap
+/opt/aws/cfn-bootstrap/bin/pip install --no-cache-dir \
+    https://s3.amazonaws.com/cloudformation-examples/aws-cfn-bootstrap-py3-latest.tar.gz
+ln -sf /opt/aws/cfn-bootstrap/bin/cfn-* /usr/local/bin/
+
+# AWS CLI v2 (replaces the AMI's Debian-packaged awscli to keep the scan surface small)
+$APT purge awscli
+cd /tmp
+if [ "$USE_GRAVITON" = true ]; then
+  curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o awscliv2.zip
+else
+  curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o awscliv2.zip
+fi
+unzip -q -o awscliv2.zip
+./aws/install --update
+rm -rf /tmp/aws /tmp/awscliv2.zip
+cd -
+
+# CloudWatch agent
+curl -fsSL "https://s3.amazonaws.com/amazoncloudwatch-agent/debian/$ARCH/latest/amazon-cloudwatch-agent.deb" \
+    -o /tmp/amazon-cloudwatch-agent.deb
+dpkg -i -E /tmp/amazon-cloudwatch-agent.deb
+rm -f /tmp/amazon-cloudwatch-agent.deb
+# collectd for metrics
+$APT install collectd
+
+# SSM agent: the Debian AMI does not include it (Ubuntu ships it as a snap)
+curl -fsSL "https://s3.us-east-1.amazonaws.com/amazon-ssm-us-east-1/latest/debian_$ARCH/amazon-ssm-agent.deb" \
+    -o /tmp/amazon-ssm-agent.deb
+dpkg -i /tmp/amazon-ssm-agent.deb
+rm -f /tmp/amazon-ssm-agent.deb
+if [ ! "$IN_DOCKER" = true ]; then
+    systemctl enable amazon-ssm-agent
+fi
+
+# CodeDeploy agent - requires ruby
+if [ "$INSTALL_CODE_DEPLOY_AGENT" = true ]; then
+    $APT install ruby
+    cd /tmp
+    curl -fsSL https://aws-codedeploy-us-west-1.s3.us-west-1.amazonaws.com/latest/install -o install
+    chmod +x ./install
+    ./install auto
+    cd -
+fi
+
+# EFS mount helper, built from source (same steps as the Ubuntu script; verified on trixie)
+if [ "$INSTALL_EFS_UTILS" = true ]; then
+    $APT install cmake git binutils golang-go pkg-config libssl-dev
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -q -y --no-modify-path --default-toolchain stable
+    # --no-modify-path: we delete ~/.cargo afterwards, so rustup must not add
+    # '. $HOME/.cargo/env' to admin's .profile/.bashrc. Packer runs this via `sudo -E`, so $HOME may be /home/admin while euid is root.
+    export PATH="$HOME/.cargo/bin:/root/.cargo/bin:$PATH"
+    git clone https://github.com/aws/efs-utils /tmp/efs-utils
+    cd /tmp/efs-utils
+    ./build-deb.sh
+    ls /tmp/efs-utils/build/amazon-efs-utils*.deb >/dev/null 2>&1 || { echo "ERROR: amazon-efs-utils .deb not produced by build-deb.sh"; exit 1; }
+    $APT install ./build/amazon-efs-utils*deb
+    cd -
+    # remove the build toolchain so it isn't baked into the AMI (scanner surface)
+    rm -rf /tmp/efs-utils "$HOME/.cargo" "$HOME/.rustup" /root/.cargo /root/.rustup
+    $APT purge golang-go cmake
+fi
+
+# RDS SSL CA for Aurora
+mkdir -p /opt/aws/rds
+cd /opt/aws/rds
+wget -q https://www.amazontrust.com/repository/AmazonRootCA1.pem
+cd -
+
+echo "$(date): ### Finished debian_13_preinstall.sh ###"
