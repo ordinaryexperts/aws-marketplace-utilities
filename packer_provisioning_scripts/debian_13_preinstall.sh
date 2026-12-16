@@ -34,11 +34,14 @@ $APT update && $APT upgrade
 # helpful utilities. The Debian cloud AMI ships without rsyslog, cron and logrotate;
 # every pattern's CloudWatch config tails /var/log/syslog and /var/log/auth.log, and
 # several patterns install crontabs and logrotate configs.
+# --no-install-recommends everywhere in this script: Recommends would pull in exim4 (via cron),
+# openjdk and libvirt (via collectd) and bloat the AMI vulnerability-scan surface. Pattern
+# appinstall scripts are unaffected and still get Recommends.
 # Time sync: the AMI's systemd-timesyncd is used, pointed at the Amazon Time Sync Service.
-$APT install ca-certificates curl git gnupg jq lsb-release unzip vim wget zip xfsprogs \
+$APT install --no-install-recommends ca-certificates curl git gnupg jq lsb-release unzip vim wget zip xfsprogs \
     rsyslog cron logrotate gettext-base python3-venv
 mkdir -p /etc/systemd/timesyncd.conf.d
-printf '[Time]\nNTP=169.254.169.123\n' > /etc/systemd/timesyncd.conf.d/50-aws.conf
+printf '[Time]\nNTP=169.254.169.123 fd00:ec2::123\n' > /etc/systemd/timesyncd.conf.d/50-aws.conf
 if [ ! "$IN_DOCKER" = true ]; then
     systemctl enable rsyslog cron
     systemctl restart systemd-timesyncd
@@ -71,7 +74,7 @@ curl -fsSL "https://s3.amazonaws.com/amazoncloudwatch-agent/debian/$ARCH/latest/
 dpkg -i -E /tmp/amazon-cloudwatch-agent.deb
 rm -f /tmp/amazon-cloudwatch-agent.deb
 # collectd for metrics
-$APT install collectd
+$APT install --no-install-recommends collectd
 
 # SSM agent: the Debian AMI does not include it (Ubuntu ships it as a snap)
 curl -fsSL "https://s3.us-east-1.amazonaws.com/amazon-ssm-us-east-1/latest/debian_$ARCH/amazon-ssm-agent.deb" \
@@ -84,17 +87,20 @@ fi
 
 # CodeDeploy agent - requires ruby
 if [ "$INSTALL_CODE_DEPLOY_AGENT" = true ]; then
-    $APT install ruby
+    # Agent v2 ("latestv2") is a native package with no Ruby dependency. The v1.8 installer
+    # ("latest") rejects Ruby 3.3, which is what Debian 13 ships. The installer needs gdebi.
+    $APT install --no-install-recommends gdebi-core
     cd /tmp
-    curl -fsSL https://aws-codedeploy-us-west-1.s3.us-west-1.amazonaws.com/latest/install -o install
+    curl -fsSL https://aws-codedeploy-us-west-1.s3.us-west-1.amazonaws.com/latestv2/install -o install
     chmod +x ./install
     ./install auto
+    rm -f ./install
     cd -
 fi
 
 # EFS mount helper, built from source (same steps as the Ubuntu script; verified on trixie)
 if [ "$INSTALL_EFS_UTILS" = true ]; then
-    $APT install cmake git binutils golang-go pkg-config libssl-dev
+    $APT install --no-install-recommends cmake git binutils golang-go pkg-config libssl-dev gcc libc6-dev make
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -q -y --no-modify-path --default-toolchain stable
     # --no-modify-path: we delete ~/.cargo afterwards, so rustup must not add
     # '. $HOME/.cargo/env' to admin's .profile/.bashrc. Packer runs this via `sudo -E`, so $HOME may be /home/admin while euid is root.
@@ -103,7 +109,7 @@ if [ "$INSTALL_EFS_UTILS" = true ]; then
     cd /tmp/efs-utils
     ./build-deb.sh
     ls /tmp/efs-utils/build/amazon-efs-utils*.deb >/dev/null 2>&1 || { echo "ERROR: amazon-efs-utils .deb not produced by build-deb.sh"; exit 1; }
-    $APT install ./build/amazon-efs-utils*deb
+    $APT install --no-install-recommends ./build/amazon-efs-utils*deb
     cd -
     # remove the build toolchain so it isn't baked into the AMI (scanner surface)
     rm -rf /tmp/efs-utils "$HOME/.cargo" "$HOME/.rustup" /root/.cargo /root/.rustup
