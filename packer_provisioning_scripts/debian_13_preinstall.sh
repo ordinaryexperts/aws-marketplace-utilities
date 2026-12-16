@@ -85,7 +85,7 @@ if [ ! "$IN_DOCKER" = true ]; then
     systemctl enable amazon-ssm-agent
 fi
 
-# CodeDeploy agent - requires ruby
+# CodeDeploy agent (v2 is a native package, no Ruby needed)
 if [ "$INSTALL_CODE_DEPLOY_AGENT" = true ]; then
     # Agent v2 ("latestv2") is a native package with no Ruby dependency. The v1.8 installer
     # ("latest") rejects Ruby 3.3, which is what Debian 13 ships. The installer needs gdebi.
@@ -95,6 +95,7 @@ if [ "$INSTALL_CODE_DEPLOY_AGENT" = true ]; then
     chmod +x ./install
     ./install auto
     rm -f ./install
+    $APT purge gdebi-core
     cd -
 fi
 
@@ -113,7 +114,7 @@ if [ "$INSTALL_EFS_UTILS" = true ]; then
     cd -
     # remove the build toolchain so it isn't baked into the AMI (scanner surface)
     rm -rf /tmp/efs-utils "$HOME/.cargo" "$HOME/.rustup" /root/.cargo /root/.rustup
-    $APT purge golang-go cmake
+    $APT purge golang-go cmake gcc libc6-dev make
 fi
 
 # RDS SSL CA for Aurora
