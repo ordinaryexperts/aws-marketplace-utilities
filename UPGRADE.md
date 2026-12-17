@@ -20,6 +20,12 @@ Do NOT use this doc for:
   - `oe-patterns-prod` (account `879777583535`) — for the Marketplace-destined AMI build, `marketplace-validate`, `marketplace-submit`, `marketplace-status`.
   - `oe-patterns-test` (account `343218188409`) — for `terraform test` on the companion `terraform-aws-marketplace-oe-patterns-*` repos.
 - Docker + docker-compose available (all `make` targets run through docker-compose).
+- **AWS credentials exported as static env vars** before invoking any `make` target. `docker-compose.yml` forwards `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` from the host environment into the container, but **does not forward `AWS_PROFILE`**. Just running `AWS_PROFILE=oe-patterns-dev make ami-ec2-build` fails inside the container with `no valid credential sources for found`. Use:
+  ```bash
+  eval "$(aws configure export-credentials --profile oe-patterns-dev --format env)"
+  export AWS_DEFAULT_REGION=us-east-1 AWS_REGION=us-east-1
+  ```
+  before any deploy/build/test target. Or chain them inline (`eval "$(aws ... --format env)" && make deploy`).
 - `gh` CLI authenticated: `gh auth status`.
 - Pattern repo checked out.
 - Working from a `feature/upgrade` branch (git-flow).
@@ -48,7 +54,7 @@ Do NOT use this doc for:
 Before starting, check the pattern's own `CLAUDE.md` for an "Upgrade Workflow" section or similar. Some patterns have pattern-specific gotchas that live there (image pinning conventions, root volume minimums, config file layouts, etc.) — they supplement this doc rather than duplicate it.
 
 Examples:
-- Discourse: `discourse/base` image must be pinned in `packer/ubuntu_2404_appinstall.sh` in **both** the `git checkout <sha>` of `discourse_docker` AND the `docker pull discourse/base:<version>` — both must reference the same image version. Needs 40GB root volume.
+- Discourse: `discourse/base` image must be pinned in the pattern's `packer/*_appinstall.sh` in **both** the `git checkout <sha>` of `discourse_docker` AND the `docker pull discourse/base:<version>` — both must reference the same image version. Needs 40GB root volume.
 - Mastodon: uses `setup.py` + `-e .` in `requirements.txt` (not all patterns do).
 
 ### Brand alignment check (one-time per pattern)
@@ -74,7 +80,7 @@ If the live AWS Marketplace product title still uses the older "Ordinary Experts
 
 ### 1.1 Find the current version
 
-Look in the pattern repo's packer install script (typically `packer/ubuntu_2404_appinstall.sh`). The version is usually a variable near the top:
+Look in the pattern repo's packer install script, `packer/*_appinstall.sh` (for example `packer/ubuntu_2404_appinstall.sh` or `packer/debian_13_appinstall.sh`). The version is usually a variable near the top:
 
 ```bash
 MASTODON_VERSION=4.5.6         # Mastodon
@@ -140,7 +146,7 @@ git checkout -b feature/upgrade
 
 ### 2.2 Bump the version variable
 
-Edit `packer/ubuntu_2404_appinstall.sh` (or `packer/ubuntu_2204_appinstall.sh` for older WordPress). Update the single version variable identified in Phase 1.
+Edit the pattern's `packer/*_appinstall.sh` (the file name follows the base OS, e.g. `ubuntu_2404_appinstall.sh` or `debian_13_appinstall.sh`). Update the single version variable identified in Phase 1.
 
 If Phase 1 found additional dependency changes:
 - New Ruby version → update `RUBY_VERSION=`
@@ -230,6 +236,24 @@ AWS_PROFILE=oe-patterns-dev make ami-ec2-build TEMPLATE_VERSION=<new-version>
 Typical duration: 20-40 minutes depending on the pattern (Discourse is slower because it pulls the full `discourse/base` image).
 
 Build output is also saved to `logs/ami-build-YYYYMMDD-HHMMSS.log` (add `logs/` to `.gitignore` if it isn't already).
+
+### 3.1.1 Scan the AMI
+
+Run the Inspector vulnerability gate on every AMI you build, dev or prod, using the AMI ID from the build output (see 3.2):
+
+```bash
+python3 ../aws-marketplace-utilities/scripts/ami_scan.py <ami-id>
+```
+
+It starts an Amazon Inspector on-demand AMI scan and takes about 15 minutes. Exit codes: `0` pass, `1` BLOCK, `2` the scan could not run.
+
+- **BLOCK**: a fixable HIGH/CRITICAL finding in an OS package (path `/var/lib/dpkg/status`). Marketplace rejects AMIs for these. Fix the cause (rebuild to pick up the update, or stop installing the package) and rebuild. Never suppress or filter a finding.
+- **REVIEW**: fixable findings in files the app bundles (lockfiles, vendored binaries). They don't change the exit code, but list them in the release notes for the reviewer.
+- `--block-all-paths` makes every fixable HIGH/CRITICAL finding BLOCK.
+
+> **Needs boto3/botocore 1.45 or newer.** The Inspector on-demand AMI scan API is missing from older botocore, including the Debian/Ubuntu system package. Use a venv: `python3 -m venv ~/.venvs/ami-scan && ~/.venvs/ami-scan/bin/pip install 'boto3>=1.45'`, then run the script with `~/.venvs/ami-scan/bin/python`.
+
+> On Ubuntu, Inspector counts Ubuntu Pro (ESM) fixes as "fixable", so BLOCK can include fixes that the free archive doesn't have. On Debian every fix is in the free archive, so a BLOCK means the build missed an update.
 
 ### 3.2 Capture the new AMI ID
 
@@ -441,6 +465,8 @@ The pattern version is independent from the upstream version — it is the versi
 
 Document the upgrade, breaking changes, and any manual migration steps users need to follow.
 
+> **ASCII-only release notes.** The Marketplace Catalog API rejects non-ASCII characters in `ReleaseNotes` with `INVALID_RELEASE_NOTES` (e.g. `Remove the following unsupported characters: [—].`). Editor smart-quote / em-dash autocorrect is the usual culprit. Before committing the CHANGELOG, scan the new entry: `grep -P "[^\x00-\x7F]" CHANGELOG.md`. Replace `—` with `--`, `'`/`'` with `'`, `"`/`"` with `"`. Catching this here saves a failed Phase 6.2 round-trip.
+
 ### 5.4 Commit to the release branch
 
 ```bash
@@ -459,6 +485,8 @@ This phase uses the AWS Marketplace Catalog API via `scripts/marketplace.py` (sh
 ### Prerequisites
 
 - **Prod AMI built** — run `AWS_PROFILE=oe-patterns-prod make ami-ec2-build TEMPLATE_VERSION=<version>` (same packer invocation as Phase 3.1, different profile). The Marketplace ingestion role only reads AMIs from the prod account. Update `AMI_ID` in `cdk/<app>/<app>_stack.py` to the new prod AMI ID before running `marketplace-submit` in 6.2.
+- **Prod AMI scanned** — run `ami_scan.py <prod-ami-id>` (Phase 3.1.1) with `oe-patterns-prod` credentials. Do not submit while it exits non-zero. Include the REVIEW list in the release review.
+- **Every version needs a new prod AMI, including template-only hotfixes.** Marketplace rejects a version whose AMI ID was used by an earlier version of the product, with `FailureCode: CLIENT_ERROR` / `DUPLICATE_AMI_ID` ("The AMI Id must be different from AMI Id used in other versions of this product"). Seen 2026-12-17 on Pixelfed 2.2.1. Rebuild the prod AMI from the release branch's unchanged `packer/` (this also picks up current OS updates), rather than reusing the previous version's AMI.
 - `marketplace_config.yaml` exists in the repo root. Required fields:
   - `product_id` — the AWS Marketplace product identifier (from the Management Portal). Older products use UUID format (e.g. `d0a98067-9a26-440a-858e-00193a953934`), newer products use the `prod-*` format (e.g. `prod-xytpfnlptgpg6`). Both work with `marketplace.py`.
   - `ami_access_role_arn` — IAM role that lets Marketplace read the AMI. **Use `arn:aws:iam::879777583535:role/AWSMarketplaceAMIScanning`** — this is the role with the AWS-managed `AWSMarketplaceAmiIngestion` policy attached. Do **not** use `arn:aws:iam::879777583535:role/AwsMarketplaceAmiIngestion`; its inline policy is incomplete and causes `IMAGE_ACCESS_EXCEPTION`.
@@ -488,9 +516,14 @@ template_pattern: "<pattern-name>"  # e.g. "mastodon"
 
 include_standalone_ami: false
 
+# Ubuntu-based AMI:
 operating_system: "UBUNTU"
 operating_system_version: "24.04"
 username: "ubuntu"
+# Debian-based AMI (use instead of the three lines above):
+# operating_system: "DEBIAN"
+# operating_system_version: "13"
+# username: "admin"
 recommended_instance_type: "m5.xlarge"
 
 usage_instructions: >-
@@ -557,6 +590,8 @@ AWS_PROFILE=oe-patterns-dev make publish-diagram TEMPLATE_VERSION=<new-pattern-v
 
 Same bucket, `<pattern>/<version>/diagram.png` path.
 
+> **Bump `architecture_diagram_url` in `marketplace_config.yaml` too.** The URL is currently pinned to a specific `<pattern>/<version>/diagram.png` path. `make publish-diagram` only uploads the file — it does not edit the config. If you forget, `marketplace-submit` quietly references the *previous* version's diagram (and Marketplace accepts it, so no error). Either bump the version in the URL each release, or replace the literal version with `{version}` if the submit script supports template substitution for that field.
+
 ### 6.2 Submit the new version
 
 ```bash
@@ -614,18 +649,29 @@ git branch -d release/<new-pattern-version>
 git push origin main develop <new-pattern-version>
 ```
 
-### 7.2 Restore the dev AMI reference for taskcat
+### 7.2 Rebuild the dev AMI with the final pattern version, then restore the reference
 
-CI runs weekly taskcat tests against the AMI referenced in `cdk/<app>/<app>_stack.py`. If the stack is left pointing at the **prod** AMI used for Marketplace submission, taskcat (running in `oe-patterns-dev`) cannot find it. Put the dev AMI ID from Phase 3 back into the stack on `develop`:
+CI runs weekly taskcat tests against the AMI referenced in `cdk/<app>/<app>_stack.py`. If the stack on `develop` is left pointing at the **prod** AMI from Phase 6, taskcat (running in `oe-patterns-dev`) cannot read it.
+
+The dev AMI built back in Phase 3 was named with the pattern version known at that time (e.g. `<app>-1.4.0-...`). If the release branch ended up using a different number (e.g. promoted to `2.0.0`), that label is now stale. Rebuild the dev AMI under `oe-patterns-dev` with the final `TEMPLATE_VERSION` so the on-disk name matches the shipped pattern version:
+
+```bash
+AWS_PROFILE=oe-patterns-dev make ami-ec2-build TEMPLATE_VERSION=<final-pattern-version>
+```
+
+Capture the new AMI ID, then put it into `cdk/<app>/<app>_stack.py` on `develop`:
 
 ```bash
 git checkout develop
-# Edit cdk/<app>/<app>_stack.py: AMI_ID = "<dev-ami-id-from-phase-3.2>"
-git commit -am "Restore dev AMI reference for post-<new-version> taskcat"
+# Edit cdk/<app>/<app>_stack.py:
+#   AMI_ID = "<new-dev-ami-id>"  # ordinary-experts-patterns-<app>-<final-version>-...
+git commit -am "Restore dev AMI reference for post-<final-version> taskcat"
 git push origin develop
 ```
 
-Alternative: if the dev AMI is stale (older than the prod AMI built in Phase 6 prerequisites), run `AWS_PROFILE=oe-patterns-dev make ami-ec2-build` again to refresh.
+The packer script and `SCRIPT_VERSION` haven't changed since Phase 3, so the new AMI is functionally identical to the prod AMI — only the embedded name string and the AWS account differ. The rebuild exists purely so the dev AMI's name reflects the version that actually shipped, which keeps `list_realms`/CloudWatch logs/incident triage readable.
+
+If you don't care about the cosmetic version-label mismatch, you can skip the rebuild and just point the stack at the original Phase 3 dev AMI ID — it works identically for taskcat purposes.
 
 (Multi-region `make ami-ec2-copy` is no longer needed — taskcat runs in us-east-1 and the Marketplace Catalog API handles multi-region replication of the prod AMI automatically.)
 
@@ -703,7 +749,7 @@ python3 scripts/refresh-patterns.py --aws
 
 The script:
 - Re-reads each pattern's `CHANGELOG.md` for the latest `mp_version` and `mp_release_date` (uses the version's git tag date when CHANGELOG has no inline date).
-- Re-reads each `packer/ubuntu_*_appinstall.sh` for the FOSS version pin (`mp_foss_version_var`).
+- Re-reads each `packer/*_appinstall.sh` for the FOSS version pin (`mp_foss_version_var`).
 - Queries upstream GitHub releases (or PyPI for Open WebUI) for `foss_latest_version` — falls back to highest semver-shaped tag for repos that don't publish Releases (WordPress, Drupal, Bluesky PDS).
 - Re-reads sibling `terraform-aws-marketplace-oe-patterns-<slug>/CHANGELOG.md` for `tf_module_version`.
 - Walks `s3://aws-marketplace-data-feeds-delivery-resources-oe-us-east-1/` (default profile `oe-patterns-prod`; override with `--aws-profile`) to count distinct ACTIVE agreements per `marketplace_product_id` (`active_subscribers`) and distinct agreements with usage in the last 30 days (`running_subscribers`).
@@ -786,6 +832,53 @@ Treat generated files as drafts. Edit for voice, accuracy, and brand fit. Add sc
 - Secrets Manager access denied — IAM role change needed
 - Database connection — Aurora may not be ready; check timeouts in user_data.sh
 
+### Deploy fails with `AWS::EarlyValidation::ResourceExistenceCheck`
+
+**Symptoms:** `make deploy` exits before any per-resource events fire, with:
+
+```
+❌  <stack> failed: ToolkitError: Failed to create ChangeSet cdk-deploy-change-set on <stack>: FAILED, The following hook(s)/validation failed: [AWS::EarlyValidation::ResourceExistenceCheck]. To troubleshoot Early Validation errors, use the DescribeEvents API for detailed failure information.
+```
+
+`describe-stack-events` only shows the top-level `REVIEW_IN_PROGRESS` event — the per-resource cause is hidden behind the newer `DescribeEvents` API:
+
+```bash
+aws cloudformation describe-events \
+  --change-set-name cdk-deploy-change-set \
+  --stack-name <stack> \
+  --region us-east-1
+```
+
+The `OperationEvents` array contains a `VALIDATION_ERROR` entry naming the offending resource (e.g. `AWS::SES::EmailIdentity` already exists, ACM certificate not found, IAM role missing). Common cases:
+
+- **SES domain identity collision** — see entry below.
+- **ACM cert** — referenced cert was deleted or in the wrong region.
+- **IAM role** — Marketplace ingestion role got deleted or renamed.
+
+### SES domain identity collision in dev
+
+**Symptoms:** Early-validation reports:
+
+```
+Resource of type 'AWS::SES::EmailIdentity' with identifier '<root-domain>' already exists.
+```
+
+In the dev account (`oe-patterns-dev`), every pattern's dev stack uses the same root domain (e.g. `dev.patterns.ordinaryexperts.com`). `SesCreateDomainIdentity=true` works for the first stack, but every subsequent pattern in the account hits this. Two fixes:
+
+- **Per-deploy override** (cleanest — don't commit the change). Bypass the Makefile's hardcoded `SesCreateDomainIdentity=true` by calling the underlying `cdk deploy` directly with `SesCreateDomainIdentity=false`:
+  ```bash
+  docker compose run -w /code/cdk --rm devenv cdk deploy \
+    --require-approval never \
+    --parameters AlbCertificateArn=... \
+    --parameters AsgAmiIdv<NNN>=ami-... \
+    --parameters DnsHostname=... \
+    --parameters DnsRoute53HostedZoneName=... \
+    --parameters SesCreateDomainIdentity=false \
+    [other params from your Makefile]
+  ```
+  The stack reuses the existing identity owned by the sibling pattern.
+- **One-time identity ownership transfer** — only useful if you're cycling out the pattern that currently owns it. Otherwise stick with the override.
+
 ### Taskcat `DELETE_FAILED`
 
 **Symptoms:** Taskcat cannot fully tear down resources after test.
@@ -829,6 +922,23 @@ Error: delivery_option.short_description is required in marketplace_config.yaml
 Or similar for `long_description` or `architecture_diagram_url`.
 
 Fix: add the `delivery_option` block to `marketplace_config.yaml` (see example in Phase 6 Prerequisites). These three fields are mandatory for CloudFormation delivery options on AWS Marketplace.
+
+### Marketplace submit fails: `INVALID_RELEASE_NOTES`
+
+**Symptoms:** `make marketplace-status` reports:
+
+```
+Error: INVALID_RELEASE_NOTES
+Message: Remove the following unsupported characters: [—].
+```
+
+(or any other non-ASCII char in the brackets — em-dash, smart quotes, en-dash, etc.)
+
+The Marketplace Catalog API only accepts ASCII in `ReleaseNotes`. The submit script reads the release notes from the version's `CHANGELOG.md` entry verbatim, so any non-ASCII char that an editor's autocorrect snuck into the entry triggers this.
+
+Fix: scan the offending CHANGELOG entry (`grep -P "[^\x00-\x7F]" CHANGELOG.md`), replace the bad characters with ASCII equivalents (`—` → `--`, smart quotes → straight quotes), commit, and re-run `make marketplace-submit` from Phase 6.2. The failed changeset is in terminal state and does not block the new submission.
+
+Prevention: add the same `grep` check to your pre-release checklist (mentioned in Phase 5.3).
 
 ### `terraform test` fails with certificate not found or RDS snapshot quota
 
