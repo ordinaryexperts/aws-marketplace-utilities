@@ -29,7 +29,9 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 APT="apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
-$APT update && $APT upgrade
+# full-upgrade, not upgrade: a new kernel ABI is a new package, which plain `upgrade` holds back
+# (the AMI would then ship the old kernel, with its CVEs, next to a newer one pulled in later).
+$APT update && $APT full-upgrade
 
 # helpful utilities. The Debian cloud AMI ships without rsyslog, cron and logrotate;
 # every pattern's CloudWatch config tails /var/log/syslog and /var/log/auth.log, and
