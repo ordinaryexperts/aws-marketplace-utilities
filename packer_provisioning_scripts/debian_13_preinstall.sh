@@ -104,19 +104,24 @@ fi
 # EFS mount helper, built from source (same steps as the Ubuntu script; verified on trixie)
 if [ "$INSTALL_EFS_UTILS" = true ]; then
     $APT install --no-install-recommends cmake git binutils golang-go pkg-config libssl-dev gcc libc6-dev make
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -q -y --no-modify-path --default-toolchain stable
-    # --no-modify-path: we delete ~/.cargo afterwards, so rustup must not add
-    # '. $HOME/.cargo/env' to admin's .profile/.bashrc. Packer runs this via `sudo -E`, so $HOME may be /home/admin while euid is root.
-    export PATH="$HOME/.cargo/bin:/root/.cargo/bin:$PATH"
-    git clone https://github.com/aws/efs-utils /tmp/efs-utils
-    cd /tmp/efs-utils
-    ./build-deb.sh
+    # Packer runs provisioners via `sudo -E`, which keeps HOME=/home/admin while euid is root.
+    # rustup then complains "$HOME differs from euid-obtained home directory" and installs
+    # root-owned files into admin's home. Build in a subshell with root's own HOME, so rustup,
+    # cargo and the build all use /root (and the rest of this script keeps its environment).
+    (
+        export HOME=/root
+        # --no-modify-path: ~/.cargo is deleted afterwards, so no '. $HOME/.cargo/env' in .profile/.bashrc
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -q -y --no-modify-path --default-toolchain stable
+        export PATH="/root/.cargo/bin:$PATH"
+        git clone https://github.com/aws/efs-utils /tmp/efs-utils
+        cd /tmp/efs-utils
+        ./build-deb.sh
+    )
     ls /tmp/efs-utils/build/amazon-efs-utils*.deb >/dev/null 2>&1 || { echo "ERROR: amazon-efs-utils .deb not produced by build-deb.sh"; exit 1; }
-    $APT install --no-install-recommends ./build/amazon-efs-utils*deb
-    cd -
-    # remove the build toolchain so it isn't baked into the AMI (scanner surface)
-    rm -rf /tmp/efs-utils "$HOME/.cargo" "$HOME/.rustup" /root/.cargo /root/.rustup
-    $APT purge golang-go cmake gcc libc6-dev make
+    $APT install --no-install-recommends /tmp/efs-utils/build/amazon-efs-utils*deb
+    # remove the build toolchain so it isn't baked into the AMI (scanner surface); git stays (base utility)
+    rm -rf /tmp/efs-utils /root/.cargo /root/.rustup
+    $APT purge golang-go cmake gcc libc6-dev make binutils pkg-config libssl-dev
 fi
 
 # RDS SSL CA for Aurora

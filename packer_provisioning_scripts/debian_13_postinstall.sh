@@ -86,5 +86,8 @@ find / -xdev -name authorized_keys -delete
 
 # each instance must generate its own machine-id
 truncate -s 0 /etc/machine-id   # empty, not removed: rm would trigger systemd first-boot presets
+# and set its own hostname: with /etc/hostname empty, cloud-init's set_hostname writes the
+# instance's name at first boot (otherwise the build host's ip-172-31-... name is used until then)
+truncate -s 0 /etc/hostname
 
 echo "$(date): ### Finished debian_13_postinstall.sh ###"
