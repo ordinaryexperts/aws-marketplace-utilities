@@ -243,3 +243,14 @@ def test_bad_args_exit_2(argv):
 def test_default_args():
     a = ami_scan.parse_args([AMI])
     assert a.severities == ("CRITICAL", "HIGH") and not a.block_all_paths
+
+
+def test_main_setup_error_exits_2(monkeypatch, capsys):
+    from botocore.exceptions import ProfileNotFound
+
+    def boom(*a, **k):
+        raise ProfileNotFound(profile="nonexistent-xyz")
+
+    monkeypatch.setattr(ami_scan.boto3, "client", boom)
+    assert ami_scan.main([AMI]) == 2
+    assert "nonexistent-xyz" in capsys.readouterr().err

@@ -182,11 +182,21 @@ def parse_args(argv=None):
     return args
 
 
+def make_clients(region):
+    cfg = Config(retries={"mode": "standard", "max_attempts": 10})
+    return (
+        boto3.client("inspector2", region_name=region, config=cfg),
+        boto3.client("ec2", region_name=region, config=cfg),
+    )
+
+
 def main(argv=None):
     args = parse_args(argv)
-    cfg = Config(retries={"mode": "standard", "max_attempts": 10})
-    inspector = boto3.client("inspector2", region_name=args.region, config=cfg)
-    ec2 = boto3.client("ec2", region_name=args.region, config=cfg)
+    try:
+        inspector, ec2 = make_clients(args.region)
+    except (ClientError, BotoCoreError) as e:
+        print(f"Could not create AWS clients: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
     if "StartOnDemandScan" not in inspector.meta.service_model.operation_names:
         print(
             f"boto3 {boto3.__version__} has no inspector2:StartOnDemandScan; "
