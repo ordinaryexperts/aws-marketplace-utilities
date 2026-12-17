@@ -54,7 +54,7 @@ Do NOT use this doc for:
 Before starting, check the pattern's own `CLAUDE.md` for an "Upgrade Workflow" section or similar. Some patterns have pattern-specific gotchas that live there (image pinning conventions, root volume minimums, config file layouts, etc.) — they supplement this doc rather than duplicate it.
 
 Examples:
-- Discourse: `discourse/base` image must be pinned in `packer/ubuntu_2404_appinstall.sh` in **both** the `git checkout <sha>` of `discourse_docker` AND the `docker pull discourse/base:<version>` — both must reference the same image version. Needs 40GB root volume.
+- Discourse: `discourse/base` image must be pinned in the pattern's `packer/*_appinstall.sh` in **both** the `git checkout <sha>` of `discourse_docker` AND the `docker pull discourse/base:<version>` — both must reference the same image version. Needs 40GB root volume.
 - Mastodon: uses `setup.py` + `-e .` in `requirements.txt` (not all patterns do).
 
 ### Brand alignment check (one-time per pattern)
@@ -80,7 +80,7 @@ If the live AWS Marketplace product title still uses the older "Ordinary Experts
 
 ### 1.1 Find the current version
 
-Look in the pattern repo's packer install script (typically `packer/ubuntu_2404_appinstall.sh`). The version is usually a variable near the top:
+Look in the pattern repo's packer install script, `packer/*_appinstall.sh` (for example `packer/ubuntu_2404_appinstall.sh` or `packer/debian_13_appinstall.sh`). The version is usually a variable near the top:
 
 ```bash
 MASTODON_VERSION=4.5.6         # Mastodon
@@ -146,7 +146,7 @@ git checkout -b feature/upgrade
 
 ### 2.2 Bump the version variable
 
-Edit `packer/ubuntu_2404_appinstall.sh` (or `packer/ubuntu_2204_appinstall.sh` for older WordPress). Update the single version variable identified in Phase 1.
+Edit the pattern's `packer/*_appinstall.sh` (the file name follows the base OS, e.g. `ubuntu_2404_appinstall.sh` or `debian_13_appinstall.sh`). Update the single version variable identified in Phase 1.
 
 If Phase 1 found additional dependency changes:
 - New Ruby version → update `RUBY_VERSION=`
@@ -236,6 +236,24 @@ AWS_PROFILE=oe-patterns-dev make ami-ec2-build TEMPLATE_VERSION=<new-version>
 Typical duration: 20-40 minutes depending on the pattern (Discourse is slower because it pulls the full `discourse/base` image).
 
 Build output is also saved to `logs/ami-build-YYYYMMDD-HHMMSS.log` (add `logs/` to `.gitignore` if it isn't already).
+
+### 3.1.1 Scan the AMI
+
+Run the Inspector vulnerability gate on every AMI you build, dev or prod, using the AMI ID from the build output (see 3.2):
+
+```bash
+python3 ../aws-marketplace-utilities/scripts/ami_scan.py <ami-id>
+```
+
+It starts an Amazon Inspector on-demand AMI scan and takes about 15 minutes. Exit codes: `0` pass, `1` BLOCK, `2` the scan could not run.
+
+- **BLOCK**: a fixable HIGH/CRITICAL finding in an OS package (path `/var/lib/dpkg/status`). Marketplace rejects AMIs for these. Fix the cause (rebuild to pick up the update, or stop installing the package) and rebuild. Never suppress or filter a finding.
+- **REVIEW**: fixable findings in files the app bundles (lockfiles, vendored binaries). They don't change the exit code, but list them in the release notes for the reviewer.
+- `--block-all-paths` makes every fixable HIGH/CRITICAL finding BLOCK.
+
+> **Needs boto3/botocore 1.45 or newer.** The Inspector on-demand AMI scan API is missing from older botocore, including the Debian/Ubuntu system package. Use a venv: `python3 -m venv ~/.venvs/ami-scan && ~/.venvs/ami-scan/bin/pip install 'boto3>=1.45'`, then run the script with `~/.venvs/ami-scan/bin/python`.
+
+> On Ubuntu, Inspector counts Ubuntu Pro (ESM) fixes as "fixable", so BLOCK can include fixes that the free archive doesn't have. On Debian every fix is in the free archive, so a BLOCK means the build missed an update.
 
 ### 3.2 Capture the new AMI ID
 
@@ -467,6 +485,7 @@ This phase uses the AWS Marketplace Catalog API via `scripts/marketplace.py` (sh
 ### Prerequisites
 
 - **Prod AMI built** — run `AWS_PROFILE=oe-patterns-prod make ami-ec2-build TEMPLATE_VERSION=<version>` (same packer invocation as Phase 3.1, different profile). The Marketplace ingestion role only reads AMIs from the prod account. Update `AMI_ID` in `cdk/<app>/<app>_stack.py` to the new prod AMI ID before running `marketplace-submit` in 6.2.
+- **Prod AMI scanned** — run `ami_scan.py <prod-ami-id>` (Phase 3.1.1) with `oe-patterns-prod` credentials. Do not submit while it exits non-zero. Include the REVIEW list in the release review.
 - **Every version needs a new prod AMI, including template-only hotfixes.** Marketplace rejects a version whose AMI ID was used by an earlier version of the product, with `FailureCode: CLIENT_ERROR` / `DUPLICATE_AMI_ID` ("The AMI Id must be different from AMI Id used in other versions of this product"). Seen 2026-12-17 on Pixelfed 2.2.1. Rebuild the prod AMI from the release branch's unchanged `packer/` (this also picks up current OS updates), rather than reusing the previous version's AMI.
 - `marketplace_config.yaml` exists in the repo root. Required fields:
   - `product_id` — the AWS Marketplace product identifier (from the Management Portal). Older products use UUID format (e.g. `d0a98067-9a26-440a-858e-00193a953934`), newer products use the `prod-*` format (e.g. `prod-xytpfnlptgpg6`). Both work with `marketplace.py`.
@@ -497,9 +516,14 @@ template_pattern: "<pattern-name>"  # e.g. "mastodon"
 
 include_standalone_ami: false
 
+# Ubuntu-based AMI:
 operating_system: "UBUNTU"
 operating_system_version: "24.04"
 username: "ubuntu"
+# Debian-based AMI (use instead of the three lines above):
+# operating_system: "DEBIAN"
+# operating_system_version: "13"
+# username: "admin"
 recommended_instance_type: "m5.xlarge"
 
 usage_instructions: >-
@@ -725,7 +749,7 @@ python3 scripts/refresh-patterns.py --aws
 
 The script:
 - Re-reads each pattern's `CHANGELOG.md` for the latest `mp_version` and `mp_release_date` (uses the version's git tag date when CHANGELOG has no inline date).
-- Re-reads each `packer/ubuntu_*_appinstall.sh` for the FOSS version pin (`mp_foss_version_var`).
+- Re-reads each `packer/*_appinstall.sh` for the FOSS version pin (`mp_foss_version_var`).
 - Queries upstream GitHub releases (or PyPI for Open WebUI) for `foss_latest_version` — falls back to highest semver-shaped tag for repos that don't publish Releases (WordPress, Drupal, Bluesky PDS).
 - Re-reads sibling `terraform-aws-marketplace-oe-patterns-<slug>/CHANGELOG.md` for `tf_module_version`.
 - Walks `s3://aws-marketplace-data-feeds-delivery-resources-oe-us-east-1/` (default profile `oe-patterns-prod`; override with `--aws-profile`) to count distinct ACTIVE agreements per `marketplace_product_id` (`active_subscribers`) and distinct agreements with usage in the last 30 days (`running_subscribers`).

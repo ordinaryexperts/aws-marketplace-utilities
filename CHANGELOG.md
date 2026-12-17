@@ -1,6 +1,9 @@
 # Unreleased
 
 - Updating UPGRADE.md to include step to build AMI in dev account for taskcat after successful release
+- packer_provisioning_scripts/debian_13_preinstall.sh and debian_13_postinstall.sh: new provisioning scripts for Debian 13 (trixie) based AMIs. Debian provides free security updates for its full package set, where Ubuntu LTS gates many universe CVE fixes behind Ubuntu Pro. Same options as the Ubuntu preinstall (`--install-code-deploy-agent`, `--install-efs-utils`, `--use-graviton`), and both scripts fail on any error (`-e`). The preinstall runs `apt-get full-upgrade`, installs rsyslog, cron and logrotate (the Debian cloud AMI has none of them), the CloudFormation helper scripts in a venv, AWS CLI v2, the CloudWatch, SSM and CodeDeploy v2 agents and, optionally, efs-utils built from source; it uses `--no-install-recommends` and purges build-only packages afterwards to keep the vulnerability-scan surface small. The postinstall hardens sshd, purges superseded kernels, and clears the build host's identity and logs (SSM registration, SSH host keys, `authorized_keys`, `/etc/machine-id`, `/etc/hostname` so cloud-init sets the instance's own hostname at first boot, journal, syslog, caches).
+- scripts/ami_scan.py: new pre-submission CVE gate. Runs an Amazon Inspector on-demand AMI scan and exits 0 (pass), 1 (BLOCK: fixable HIGH/CRITICAL finding in an OS package) or 2 (the scan could not run). Fixable findings in app-bundled files are listed as REVIEW and do not block; `--block-all-paths` makes them block too. Needs boto3/botocore 1.45 or newer.
+- UPGRADE.md: new step 3.1.1 "Scan the AMI" and a matching prod-AMI scan prerequisite in Phase 6; `*_appinstall.sh` file names generalised for Debian-based patterns; UBUNTU and DEBIAN OS metadata examples; every Marketplace version needs a new AMI ID (`DUPLICATE_AMI_ID`).
 
 # 1.10.3
 
