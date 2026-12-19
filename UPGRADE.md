@@ -255,6 +255,8 @@ It starts an Amazon Inspector on-demand AMI scan and takes about 15 minutes. Exi
 
 > On Ubuntu, Inspector counts Ubuntu Pro (ESM) fixes as "fixable", so BLOCK can include fixes that the free archive doesn't have. On Debian every fix is in the free archive, so a BLOCK means the build missed an update.
 
+> BLOCKs on Ubuntu `linux-*` kernel packages (`linux-image-*`, `linux-modules-*`, `linux-headers-*`, `linux-aws-*`) mean the AMI kept the source AMI's old kernel. Provisioning scripts before 1.12.0 ran `apt-get upgrade`, which holds back a new kernel ABI, and never purged the build-time kernel. Bump the pattern's `SCRIPT_VERSION` to 1.12.0 or later and rebuild.
+
 ### 3.2 Capture the new AMI ID
 
 The successful build prints lines like:
