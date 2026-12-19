@@ -1,3 +1,9 @@
+# 1.12.0
+
+- packer_provisioning_scripts/ubuntu_2204_2404_preinstall.sh: run `apt-get full-upgrade` instead of `apt-get upgrade`. A new kernel ABI is a new package (`linux-image-<ver>-aws`), so plain `upgrade` held it back along with the `linux-aws` metapackages, and Ubuntu AMIs shipped the source AMI's old kernel (the Pixelfed 2.2.1 AMI's Inspector scan had about 3000 fixable HIGH/CRITICAL `linux-*` findings). Conffile changes keep the existing file (`--force-confdef --force-confold`) and the upgrade waits up to 10 minutes for the dpkg lock.
+- packer_provisioning_scripts/ubuntu_2204_2404_postinstall.sh: purge superseded kernels, as the Debian 13 script does. `autoremove` always keeps the running (build-time) kernel, so the old kernel would otherwise stay in the AMI. Every installed `linux-*` package named for an ABI version other than the newest (by `sort -V`) is purged: image, unsigned image, modules, modules-extra, headers, tools and the `linux-aws[-<series>]-headers/tools` packages. The newest version must be the one the `linux-image-aws` metapackage depends on, or the build fails; the metapackages are never purged. Does nothing when `linux-image-aws` is not installed (e.g. in Docker). Runs non-interactively (`linux-check-removal` skips its running-kernel prompt with `DEBIAN_FRONTEND=noninteractive`), and the kernel postrm hooks rerun `update-grub`, so GRUB and `/boot` keep only the new kernel. The script also gains a `#!/bin/bash` line; it still does not stop on errors in general, but a failed kernel purge now exits 1.
+- UPGRADE.md: note that `linux-*` BLOCKs in an Ubuntu AMI scan mean the pattern uses provisioning scripts older than 1.12.0.
+
 # 1.11.0
 
 - Updating UPGRADE.md to include step to build AMI in dev account for taskcat after successful release

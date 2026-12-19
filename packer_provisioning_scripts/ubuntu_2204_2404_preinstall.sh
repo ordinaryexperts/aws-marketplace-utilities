@@ -36,7 +36,12 @@ fi
 
 # apt upgrade
 export DEBIAN_FRONTEND=noninteractive
-apt-get -y update && apt-get -y upgrade
+# full-upgrade, not upgrade: a new kernel ABI is a new package (linux-image-<ver>-aws), which
+# plain `upgrade` holds back along with the linux-aws metapackages, so the AMI shipped the source
+# AMI's old kernel and its CVEs. The superseded kernel is purged in the postinstall script.
+# Keep existing config files on conffile changes rather than prompting.
+apt-get -y update
+apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 
 # install helpful utilities
 apt-get -y install curl git jq ntp software-properties-common unzip vim wget zip xfsprogs
