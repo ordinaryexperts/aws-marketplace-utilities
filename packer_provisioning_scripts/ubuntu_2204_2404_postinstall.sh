@@ -1,3 +1,4 @@
+#!/bin/bash
 #
 # AMI hardening
 #
@@ -59,6 +60,42 @@ shred -u /etc/ssh/*_key /etc/ssh/*_key.pub
 # AWS Marketplace Security Checklist
 # https://docs.aws.amazon.com/marketplace/latest/userguide/product-and-ami-policies.html#security
 sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config
+
+# Purge superseded kernels. The preinstall's full-upgrade installs the kernel ABI the linux-aws
+# metapackage now points at, but the build instance is still running the source AMI's kernel,
+# and autoremove always keeps the running kernel. Without this the AMI would ship the old
+# linux-image/linux-modules/linux-headers packages and their CVEs.
+# Every installed linux-* package named for an ABI version other than the one kept is purged:
+# linux-{image,image-unsigned,modules,modules-extra,headers,tools,cloud-tools}-<ver>-aws and
+# linux-aws[-<series>]-{headers,tools}-<ver>. The metapackages carry no version in their names,
+# so they always stay.
+# The kept version is the newest installed image, by sort -V (6.8.0-1016 < 6.8.0-1100; plain
+# sort gets that wrong), and must be the one linux-image-aws depends on.
+# No-op unless linux-image-aws is installed (containers and non-AWS kernels are left alone).
+# The image prerm's linux-check-removal skips its "removing the running kernel?" debconf prompt
+# when DEBIAN_FRONTEND=noninteractive. The kernel postrm hooks rerun update-grub and update the
+# /boot/vmlinuz{,.old} symlinks, so GRUB is left with only the kept kernel.
+export DEBIAN_FRONTEND=noninteractive
+if dpkg-query -W -f='${db:Status-Abbrev}\n' linux-image-aws 2>/dev/null | grep -q '^ii'; then
+    KERNEL_RE='^linux-.*-([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)(-aws)?$'
+    KERNEL_PKGS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-*' 2>/dev/null \
+        | awk '$1 ~ /^(ii|rc)$/ {print $2}' | grep -E "$KERNEL_RE")
+    KEEP_KERNEL=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-[0-9]*-aws' 2>/dev/null \
+        | awk '$1=="ii" {print $2}' | sed -E 's/^linux-image-(.*)-aws$/\1/' | sort -V | tail -1)
+    META_KERNEL=$(dpkg-query -W -f='${Depends}\n' linux-image-aws \
+        | grep -oE 'linux-image-[0-9][^ ,]*-aws' | sed -E 's/^linux-image-(.*)-aws$/\1/' | head -1)
+    if [ -z "$KEEP_KERNEL" ] || [ "$KEEP_KERNEL" != "$META_KERNEL" ]; then
+        echo "ERROR: newest installed kernel '$KEEP_KERNEL' is not the one linux-image-aws depends on ('$META_KERNEL')"
+        exit 1
+    fi
+    mapfile -t OLD_KERNEL_PKGS < <(echo "$KERNEL_PKGS" | sed -E "s/$KERNEL_RE/\1 &/" \
+        | awk -v keep="$KEEP_KERNEL" 'NF == 2 && $1 != keep {print $2}')
+    echo "Keeping kernel $KEEP_KERNEL; superseded kernel packages: ${OLD_KERNEL_PKGS[*]:-none}"
+    if [ "${#OLD_KERNEL_PKGS[@]}" -gt 0 ]; then
+        apt-get -y -o DPkg::Lock::Timeout=600 purge "${OLD_KERNEL_PKGS[@]}" \
+            || { echo "ERROR: purging superseded kernel packages failed"; exit 1; }
+    fi
+fi
 
 # apt cleanup
 apt-get -y autoremove
