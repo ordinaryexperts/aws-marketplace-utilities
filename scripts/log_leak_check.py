@@ -2,7 +2,7 @@
 """Post-deploy gate: fail when a pattern stack's secrets are in its shipped logs.
 
 Usage: log_leak_check.py --stack NAME [--region us-east-1]
-                         [--extra-json GLOB] [--extra-ini GLOB]
+                         [--extra-json GLOB] [--extra-ini GLOB] [--extra-env GLOB]
                          [--key-regex REGEX] [--no-journal]
                          [--timeout-minutes 10]
 
@@ -13,9 +13,15 @@ instance and counts them in what the CloudWatch agent ships (agent config
 filters emulated) and in the logs of awslogs-driver containers. Only key
 names, paths and counts come back. This script never calls Secrets Manager.
 
-It then lists the stack's CloudWatch log streams and warns about streams
-that no checked instance accounted for (for example logs of an instance the
-ASG has replaced), since their contents were not checked.
+It then lists the stack's CloudWatch log streams. A stream that no checked
+instance accounts for (for example logs of an instance the ASG has replaced)
+was not checked, so it makes the result INCOMPLETE (exit 2).
+
+Output the program prints after SSM's 24,000-character stdout limit is lost;
+the program prints decision lines first and ends with an END line, and a
+result without END is INCOMPLETE unless it already shows a leak. (SSM's S3
+output would avoid the limit, but the pattern instance role cannot write to
+S3.)
 
 Exit 0: no secret in shipped logs. 1: a secret is in a shipped log.
 2: the check could not run or could not read a shipped source.
@@ -31,11 +37,13 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from log_leak_check_lib import (
     EXIT_INCOMPLETE,
+    SSM_STDOUT_LIMIT,
     TERMINAL_STATUSES,
     aggregate,
     build_command,
     exit_code_for,
     filter_output,
+    output_complete,
     read_program,
     remote_args,
     reported_streams,
@@ -122,6 +130,10 @@ def print_invocation(instance_id, inv):
     if suppressed or err_suppressed:
         print(f"WARN\t{instance_id}\t{suppressed + err_suppressed} output line(s) "
               "outside the expected format were suppressed")
+    if not output_complete(lines):
+        print(f"WARN\t{instance_id}\tthe program's output was cut off or it did not finish "
+              f"(no END line; SSM returns the first {SSM_STDOUT_LIMIT} characters of stdout); "
+              "lines after the cut were not seen")
     return lines + err_lines
 
 
@@ -143,7 +155,7 @@ def _run(args, clients, sleep, clock):
     covered = set()
     if targets:
         command = build_command(read_program(), remote_args(
-            args.extra_json, args.extra_ini, args.key_regex, args.journal))
+            args.extra_json, args.extra_ini, args.key_regex, args.journal, args.extra_env))
         timeout = args.timeout_minutes * 60
         resp = ssm.send_command(
             InstanceIds=targets,
@@ -164,8 +176,12 @@ def _run(args, clients, sleep, clock):
             covered |= reported_streams(lines)
             codes.append(exit_code_for(inv["Status"], inv.get("ResponseCode"), lines))
 
-    for group, stream, reason in uncovered_streams(log_streams(logs, groups), covered, targets):
+    uncovered = uncovered_streams(log_streams(logs, groups), covered, targets)
+    for group, stream, reason in uncovered:
         print(f"WARN\tunchecked stream\t{group}\t{stream}\t{reason}")
+    if uncovered:
+        # shipped logs nobody checked: the check cannot vouch for the stack
+        codes.append(EXIT_INCOMPLETE)
 
     code = aggregate(codes)
     print({0: "RESULT CLEAN: no stack secret found in shipped logs",
@@ -191,6 +207,8 @@ def parse_args(argv=None):
                    help="extra JSON secrets file on the instance (glob); repeatable")
     p.add_argument("--extra-ini", action="append", default=[],
                    help="extra INI secrets file on the instance (glob); repeatable")
+    p.add_argument("--extra-env", action="append", default=[],
+                   help="extra KEY=VALUE (.env) secrets file on the instance (glob); repeatable")
     p.add_argument("--key-regex", default=None,
                    help="extra regex for secret key names, OR-ed with the built-in one")
     p.add_argument("--no-journal", dest="journal", action="store_false",

@@ -14,7 +14,10 @@ HEREDOC_TAG = "OE_LOG_LEAK_CHECK_EOF"
 # First tab-separated field of every line the on-instance program prints.
 # Any other output line is suppressed rather than shown to the operator.
 OUTPUT_TOKENS = ("CANDIDATES", "CANDIDATE", "SOURCE", "SCANNED", "SHIPPED",
-                 "JOURNAL", "UNCHECKED", "INFO", "SUMMARY", "ERROR")
+                 "JOURNAL", "UNCHECKED", "INFO", "SUMMARY", "ERROR", "END")
+
+# GetCommandInvocation returns only this much of stdout.
+SSM_STDOUT_LIMIT = 24000
 
 # The SSM agent appends this to stderr when the script exits non-zero.
 SSM_EXIT_LINE = re.compile(r"failed to run commands: exit status \d+")
@@ -29,12 +32,14 @@ def read_program(path=REMOTE_PROGRAM):
         return fh.read()
 
 
-def remote_args(extra_json=(), extra_ini=(), key_regex=None, journal=True):
+def remote_args(extra_json=(), extra_ini=(), key_regex=None, journal=True, extra_env=()):
     args = []
     for p in extra_json:
         args += ["--extra-json", p]
     for p in extra_ini:
         args += ["--extra-ini", p]
+    for p in extra_env:
+        args += ["--extra-env", p]
     if key_regex:
         args += ["--key-regex", key_regex]
     if not journal:
@@ -87,17 +92,33 @@ def reported_streams(lines):
     return out
 
 
-def has_summary(lines):
-    return any(line.split("\t", 1)[0] == "SUMMARY" for line in lines)
+def _first(line):
+    return line.split("\t", 1)[0]
+
+
+def output_complete(lines):
+    """True when the program's last line, END, arrived (output not cut off)."""
+    return bool(lines) and _first(lines[-1]) == "END"
+
+
+def reports_leak(lines):
+    return any(_first(ln) == "SHIPPED" or
+               (_first(ln) == "SUMMARY" and "result=LEAK" in ln.split("\t"))
+               for ln in lines)
 
 
 def exit_code_for(status, response_code, lines):
-    """Exit code for one instance's invocation."""
+    """Exit code for one instance's invocation.
+
+    LEAK needs a SHIPPED line or a LEAK summary (python3 also exits 1 on
+    its own errors); CLEAN needs exit 0, a CLEAN summary and the END line.
+    """
     if status not in ("Success", "Failed"):
         return EXIT_INCOMPLETE
-    if response_code == EXIT_LEAK:
+    if reports_leak(lines):
         return EXIT_LEAK
-    if response_code == EXIT_CLEAN and has_summary(lines):
+    clean = any(_first(ln) == "SUMMARY" and "result=CLEAN" in ln.split("\t") for ln in lines)
+    if response_code == EXIT_CLEAN and clean and output_complete(lines):
         return EXIT_CLEAN
     return EXIT_INCOMPLETE
 

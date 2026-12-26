@@ -47,9 +47,15 @@ def test_build_command_rejects_terminator():
 
 
 def test_remote_args():
-    assert lib.remote_args(["/a.json"], ["/z.conf"], "lic", False) == [
-        "--extra-json", "/a.json", "--extra-ini", "/z.conf", "--key-regex", "lic", "--no-journal"]
+    assert lib.remote_args(["/a.json"], ["/z.conf"], "lic", False, ["/opt/x/.env"]) == [
+        "--extra-json", "/a.json", "--extra-ini", "/z.conf", "--extra-env", "/opt/x/.env",
+        "--key-regex", "lic", "--no-journal"]
     assert lib.remote_args() == []
+
+
+def test_cli_passes_extra_env():
+    args = cli.parse_args(["--stack", "s", "--extra-env", "/opt/onyx/.env"])
+    assert args.extra_env == ["/opt/onyx/.env"]
 
 
 def test_filter_output_suppresses_unknown_lines():
@@ -61,18 +67,32 @@ def test_filter_output_suppresses_unknown_lines():
     assert kept[1] == "SHIPPED\tf:password\t/var/log/syslog\t2"
 
 
-@pytest.mark.parametrize("status,rc,summary,expected", [
-    ("Success", 0, True, 0),
-    ("Success", 0, False, 2),   # no summary: output truncated or program never ran
-    ("Failed", 1, True, 1),
-    ("Failed", 2, True, 2),
-    ("Failed", 127, False, 2),  # python3 missing
-    ("TimedOut", -1, False, 2),
-    ("Cancelled", -1, False, 2),
+CLEAN = ["SUMMARY\tcandidates=1\tresult=CLEAN", "END\tlines=2\tomitted=0"]
+LEAK = ["SUMMARY\tcandidates=1\tresult=LEAK", "SHIPPED\tf:password\t/var/log/syslog\t1",
+        "END\tlines=3\tomitted=0"]
+INCOMPLETE = ["SUMMARY\tcandidates=1\tresult=INCOMPLETE", "END\tlines=2\tomitted=0"]
+
+
+@pytest.mark.parametrize("status,rc,lines,expected", [
+    ("Success", 0, CLEAN, 0),
+    ("Success", 0, CLEAN[:1], 2),       # no END: output cut off or program never finished
+    ("Success", 0, [], 2),
+    ("Failed", 1, LEAK, 1),
+    ("Failed", 1, LEAK[1:2], 1),        # cut off, but a SHIPPED line made it
+    ("Failed", 1, [], 2),               # python3 exits 1 on its own errors too
+    ("Failed", 1, ["ERROR\tcheck aborted: OSError"], 2),
+    ("Failed", 2, INCOMPLETE, 2),
+    ("Failed", 127, [], 2),             # python3 missing
+    ("TimedOut", -1, [], 2),
+    ("Cancelled", -1, [], 2),
 ])
-def test_exit_code_for(status, rc, summary, expected):
-    lines = ["SUMMARY\tresult=X"] if summary else []
+def test_exit_code_for(status, rc, lines, expected):
     assert lib.exit_code_for(status, rc, lines) == expected
+
+
+def test_output_complete():
+    assert lib.output_complete(CLEAN)
+    assert not lib.output_complete(CLEAN[:1])
 
 
 def test_aggregate():
@@ -201,14 +221,14 @@ def _remote_output(tmp_path, leak):
          "log_stream_name": "{instance_id}-/var/log/cloud-init-output.log"}]}}}}))
     out = io.StringIO()
     args = remote.parse_args(["--secrets-dir", str(sec), "--agent-config", str(cfg),
-                              "--no-journal", "--no-auto-ini"])
-    orig = remote.instance_identity, remote.docker_awslogs_containers
-    remote.instance_identity = lambda: (IID, "h")
-    remote.docker_awslogs_containers = lambda: None
+                              "--no-journal", "--no-auto-files"])
+    orig = remote.instance_identity, remote.list_containers
+    remote.instance_identity = lambda: remote.Identity(IID, "h")
+    remote.list_containers = lambda run=None: (None, [])
     try:
         code = remote.run(args, out)
     finally:
-        remote.instance_identity, remote.docker_awslogs_containers = orig
+        remote.instance_identity, remote.list_containers = orig
     return code, out.getvalue()
 
 
@@ -333,3 +353,47 @@ def test_cli_imports_no_secrets_manager():
         assert "secretsmanager" not in src.lower()
         assert "get_secret_value" not in src.lower()
         assert "set -x" not in src.replace("`set -x`", "").replace('"set -x"', "")
+
+
+def _one_instance(env):
+    _, (cfn, asg, ec2, ssm, logs) = env
+    _resources(cfn)
+    _asg(asg, [IID])
+    _ec2(ec2, [IID])
+    _online(ssm, [IID])
+    return ssm, logs
+
+
+def test_uncovered_stream_alone_is_incomplete(env, tmp_path, capsys):
+    ssm, logs = _one_instance(env)
+    code, out = _remote_output(tmp_path, False)
+    assert code == 0
+    _send_and_get(ssm, [IID], {IID: ("Success", 0, out, "")})
+    _streams(logs, [f"{IID}-/var/log/cloud-init-output.log", f"{IID}-/var/log/unknown.log"])
+    assert _go(env) == 2
+    text = capsys.readouterr().out
+    assert f"unchecked stream\t{SYS_GROUP}\t{IID}-/var/log/unknown.log" in text
+    assert "RESULT INCOMPLETE" in text
+
+
+def test_exit_one_without_leak_lines_is_incomplete(env, capsys):
+    ssm, logs = _one_instance(env)
+    _send_and_get(ssm, [IID], {IID: ("Failed", 1, "", "Traceback (most recent call last):\n")})
+    _streams(logs, [])
+    assert _go(env) == 2
+    assert "RESULT INCOMPLETE" in capsys.readouterr().out
+
+
+def test_truncated_output_is_incomplete(env, tmp_path, capsys):
+    ssm, logs = _one_instance(env)
+    _, out = _remote_output(tmp_path, False)
+    padding = "".join(f"CANDIDATE\t/opt/oe/patterns/x.json:token_{i:05d}\n" for i in range(800))
+    big = (out.split("END\t")[0] + padding)
+    assert len(big) > 24000
+    truncated = big[:24000]          # what GetCommandInvocation returns
+    _send_and_get(ssm, [IID], {IID: ("Success", 0, truncated, "")})
+    _streams(logs, [f"{IID}-/var/log/cloud-init-output.log"])
+    assert _go(env) == 2
+    text = capsys.readouterr().out
+    assert "output was cut off" in text
+    assert "RESULT INCOMPLETE" in text

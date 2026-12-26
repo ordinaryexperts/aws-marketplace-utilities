@@ -368,12 +368,12 @@ Once the dev stack (`oe-patterns-<app>-${USER}`) is `CREATE_COMPLETE`, run (the 
 python3 ../aws-marketplace-utilities/scripts/log_leak_check.py --stack oe-patterns-<app>-${USER}
 ```
 
-with `oe-patterns-dev` credentials. **It must exit 0 before you build the prod AMI (Phase 6).** Exit codes: `0` clean, `1` a stack secret is in a log the stack ships to CloudWatch, `2` the check could not run or could not read a shipped source.
+with `oe-patterns-dev` credentials. **It must exit 0 before you build the prod AMI (Phase 6).** Exit codes: `0` clean, `1` a stack secret is in a log the stack ships to CloudWatch, `2` the check could not cover every shipped source (an `UNCHECKED` line or a `WARN` line says which). Exit 2 is not a pass: fix the cause and re-run.
 
 The check never reads Secrets Manager from your machine; the values never leave the instance. It sends a Python program to the stack's running ASG instance(s) with SSM Run Command (`AWS-RunShellScript`). On the instance, the program:
 
-- takes every string in the JSON files under `/opt/oe/patterns/` whose key looks secret (`password`, `secret`, `token`, `private`, `*_key`, `salt`, ...; not `access_key_id` or public keys; 8 characters or more), plus INI secrets files such as `/etc/zulip/zulip-secrets.conf`;
-- counts lines containing each value (raw, URL-encoded and JSON-escaped) in every file the CloudWatch agent config collects, applying each entry's `filters` the way the agent does, and in their rotated copies (`.1`, `.2.gz`, ...);
+- takes every string in the JSON files under `/opt/oe/patterns/` whose key, or a parent key, looks secret (`password`, `secret`, `token`, `private`, `*_key`, `salt`, `pwd`, `jwt`, `dsn`, camelCase forms too; not `access_key_id`, `*_id`, public keys or AWS access key ID values; 8 characters or more), plus `/etc/zulip/zulip-secrets.conf` (INI) and `/opt/onyx/.env` (KEY=VALUE) when present;
+- counts lines containing each value (raw and URL-, form-, JSON-, PHP-JSON- and Go-JSON-encoded) in every file the CloudWatch agent config collects, applying each entry's `filters` and `encoding` the way the agent does, and in their rotated copies (`.1`, `.2.gz`, ...);
 - does the same for `docker logs` of containers that use the `awslogs` logging driver;
 - scans the boot journal as information only (`JOURNAL` lines; the journal reaches CloudWatch only through files such as `/var/log/syslog`, which are checked).
 
@@ -381,9 +381,17 @@ It prints only key names, file paths and counts. A `SHIPPED <key> <file> <count>
 
 Run it again after manual verification (4.3), before destroying the stack, so logs written while the app was in use (first admin login, password resets, mail) are covered too; that run must also exit 0.
 
-The script also lists the stack's log streams and prints a `WARN unchecked stream` line for each stream no checked instance accounts for, e.g. logs from an instance the ASG has replaced. Those contents were not checked; if the old instance could have logged differently, redeploy and re-run.
+The script also lists the stack's log streams and prints a `WARN unchecked stream` line, and exits 2, for each stream no checked instance accounts for, e.g. logs from an instance the ASG has replaced. Those contents were not checked: redeploy (or delete the stale streams if they are from an instance of an earlier test) and re-run.
 
-Options: `--extra-json GLOB` / `--extra-ini GLOB` add secrets files on the instance; `--key-regex REGEX` adds key names; `--region`; `--timeout-minutes` (default 10). Needs `ssm:SendCommand`, `ssm:GetCommandInvocation`, `ssm:DescribeInstanceInformation` and read access to CloudFormation, Auto Scaling, EC2 and CloudWatch Logs; the instance needs the SSM agent online (the cdk-common ASG role includes `AmazonSSMManagedInstanceCore`).
+Other causes of exit 2, each named on an `UNCHECKED` line:
+
+- an agent `collect_list` entry the check cannot emulate exactly: `filters` together with `multi_line_start_pattern`, a filter regex outside the syntax Go RE2 and Python share (for example `(?U)`, `\p{...}`, `[[:alpha:]]`, lookaround, backreferences), or an `encoding` Python does not know;
+- an awslogs container whose `docker logs` cannot be read, whose `tag` uses a template field other than `{{.Name}}`, `{{.ID}}`, `{{.FullID}}`, `{{.ImageName}}`, `{{.ImageID}}`, `{{.ImageFullID}}` or `{{.DaemonName}}`, or whose local log cache (what `docker logs` reads under dual logging) is full, so its oldest lines may be gone;
+- the program's output was cut off by SSM's 24,000-character limit (`WARN ... no END line`). The program prints the decision lines first, so a leak is still reported.
+
+**Blind spot:** the check only knows the secrets it can read on the instance. A secret generated on the instance (for example an admin password a setup script creates) that is never written to a JSON file under `/opt/oe/patterns/` or to a file passed with `--extra-*` is invisible to it. When a pattern creates secrets that way, store them in such a file or pass the file that holds them.
+
+Options: `--extra-json GLOB` / `--extra-ini GLOB` / `--extra-env GLOB` add secrets files on the instance (Onyx's `/opt/onyx/.env` and Zulip's `zulip-secrets.conf` are read automatically); `--key-regex REGEX` adds key names; `--region`; `--timeout-minutes` (default 10). Needs `ssm:SendCommand`, `ssm:GetCommandInvocation`, `ssm:DescribeInstanceInformation` and read access to CloudFormation, Auto Scaling, EC2 and CloudWatch Logs; the instance needs the SSM agent online (the cdk-common ASG role includes `AmazonSSMManagedInstanceCore`).
 
 ### 4.2 Run basic playwright smoke tests
 

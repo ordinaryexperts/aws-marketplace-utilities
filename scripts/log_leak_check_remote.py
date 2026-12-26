@@ -6,9 +6,10 @@ log_leak_check.py sends this file to a pattern instance with SSM Run Command
 there as root. It only uses the Python 3 standard library.
 
 1. Candidate secret values come from every JSON file under /opt/oe/patterns
-   (string leaves whose key name looks secret, 8 or more characters), from
-   INI files such as /etc/zulip/zulip-secrets.conf, and from --extra-json /
-   --extra-ini files.
+   (string leaves whose key name, or a parent's, looks secret; 8 or more
+   characters; never an AWS access key ID), from known secrets files such as
+   /etc/zulip/zulip-secrets.conf (INI) and /opt/onyx/.env (KEY=VALUE), and
+   from --extra-json / --extra-ini / --extra-env files.
 2. Shipped sources are the files the CloudWatch agent config collects (with
    the entry's include/exclude filters applied, as the agent does), their
    rotated copies, and the `docker logs` output of containers that use the
@@ -16,16 +17,26 @@ there as root. It only uses the Python 3 standard library.
 3. The boot journal is scanned too and reported as informational only.
 
 The program prints only key names, file paths, container names, log group
-and stream names, and counts: never a value. Every line goes through emit(),
-which redacts any candidate value as a second line of defence, and every
-exception is reported by type name only, so a traceback cannot carry a
-value. Do not add `set -x` or print exception messages.
+and stream names, and counts: never a value. Every line goes through
+Report.emit(), which redacts any candidate value as a second line of
+defence; JSON/INI keys that are not secret-looking names are shown by
+position, not by name; every exception is reported by type name only, so a
+traceback cannot carry a value. Do not add `set -x` or print exception
+messages. The SSM agent writes this program's output to
+amazon-ssm-agent.log, which the patterns ship to CloudWatch.
+
+Output is buffered and printed decision lines first (SUMMARY, SHIPPED,
+UNCHECKED, ERROR), then SOURCE lines, then the rest, within OUTPUT_BUDGET
+characters (SSM returns only the first 24,000). The last line is END; the
+operator treats output without it as cut off.
 
 Exit 0: clean. 1: a candidate value is in a shipped source. 2: the check
-could not run, or a shipped source could not be read.
+could not run, or a shipped source could not be read or emulated.
 """
 import argparse
+import codecs
 import configparser
+import fnmatch
 import glob
 import gzip
 import json
@@ -34,77 +45,170 @@ import re
 import socket
 import subprocess
 import sys
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 SECRETS_DIR = "/opt/oe/patterns"
 AGENT_CONFIG = "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json"
 AGENT_CONFIG_DIR = "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d"
-AUTO_INI_FILES = ("/etc/zulip/zulip-secrets.conf",)
+# Secrets files read when present: (path, format)
+AUTO_FILES = (("/etc/zulip/zulip-secrets.conf", "ini"), ("/opt/onyx/.env", "env"))
 MIN_LEN = 8
+OUTPUT_BUDGET = 22000
 
-# Key names whose string values are treated as secrets. Beyond the obvious
-# words this matches `key` as a name component (WordPress AUTH_KEY, Zulip
-# camo_key, Rails active_record_encryption_primary_key) and salts.
+# Key names whose string values are treated as secrets, matched against the
+# key in snake_case (camelCase is split first). Besides the obvious words,
+# `key`, `pwd`, `jwt` and `dsn` match as name components (WordPress
+# AUTH_KEY, Zulip camo_key, Rails *_primary_key, signingKey, SENTRY_DSN).
 SECRET_KEY_RE = re.compile(
     r"(?i)(pass(word)?|secret|token|private|api[_-]?key|app[_-]?key"
-    r"|smtp_password|salt|credential|(^|[_.-])key($|[_.-]))"
+    r"|smtp_password|salt|credential|(^|[_.-])(key|pwd|jwt|dsn)($|[_.-]))"
 )
-# Never secrets: AWS access key IDs (they appear in logs legitimately),
-# public keys, and references to secrets rather than the secrets.
-NOT_SECRET_KEY_RE = re.compile(r"(?i)(access_key_id|public|_arn$|_name$|_path$|_file$|_url$)")
+# Never secrets: AWS access key IDs, public keys, IDs, and references to
+# secrets rather than the secrets.
+NOT_SECRET_KEY_RE = re.compile(
+    r"(?i)(access_key_id|public|(^|_)id$|_arn$|_name$|_path$|_file$|_url$)")
+# An AWS access key ID is an identifier that appears in logs legitimately
+# (Zulip's s3_key, Pixelfed's SES_KEY), whatever its key is called.
+ACCESS_KEY_ID_RE = re.compile(r"(AKIA|ASIA)[A-Z0-9]{16}")
 
-ROTATED_RE = r"(\.\d+|-\d{8,10})(\.gz)?$"
+ROTATED_RE = re.compile(r"(.+?)(\.\d+|-\d{8,10})(\.gz)?")
+MAGIC_RE = re.compile(r"[*?[]")
+TAG_RE = re.compile(r"\{\{\s*\.(\w+)\s*\}\}")
 
 EXIT_CLEAN, EXIT_LEAK, EXIT_INCOMPLETE = 0, 1, 2
 
 
 # ---------------------------------------------------------------- candidates
 
+def _snake(key):
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(key)).lower()
+
+
+def is_excluded_key(key):
+    return bool(NOT_SECRET_KEY_RE.search(_snake(key)))
+
+
 def is_secret_key(key, extra_re=None):
-    key = str(key)
-    if NOT_SECRET_KEY_RE.search(key):
+    if is_excluded_key(key):
         return False
-    return bool(SECRET_KEY_RE.search(key) or (extra_re is not None and extra_re.search(key)))
+    k = _snake(key)
+    return bool(SECRET_KEY_RE.search(k) or
+                (extra_re is not None and (extra_re.search(str(key)) or extra_re.search(k))))
+
+
+def keep_value(value):
+    return (isinstance(value, str) and len(value) >= MIN_LEN
+            and not ACCESS_KEY_ID_RE.fullmatch(value))
+
+
+def _shown(key, index, extra_re):
+    """A key as printed in a label: its name only when it is a secret name."""
+    return str(key) if is_secret_key(key, extra_re) else f"#{index}"
 
 
 def json_candidates(data, file_label, extra_re=None):
-    """[(label, value)] for secret-looking string leaves of parsed JSON."""
+    """[(label, value)] for secret string leaves of parsed JSON.
+
+    A leaf is secret when its key, or any parent key, is a secret name and
+    its own key is not excluded (access_key_id, public, *_id, ...).
+    """
     out = []
 
-    def walk(obj, path, key):
+    def walk(obj, path, key, inherited):
         if isinstance(obj, dict):
-            for k, v in obj.items():
-                walk(v, f"{path}.{k}" if path else str(k), k)
+            for i, (k, v) in enumerate(obj.items()):
+                shown = _shown(k, i, extra_re)
+                walk(v, f"{path}.{shown}" if path else shown, k,
+                     inherited or is_secret_key(k, extra_re))
         elif isinstance(obj, list):
             for i, v in enumerate(obj):
-                walk(v, f"{path}[{i}]", key)
-        elif (isinstance(obj, str) and key is not None
-              and is_secret_key(key, extra_re) and len(obj) >= MIN_LEN):
+                walk(v, f"{path}[{i}]", key, inherited)
+        elif (key is not None and keep_value(obj) and not is_excluded_key(key)
+              and (inherited or is_secret_key(key, extra_re))):
             out.append((f"{file_label}:{path}", obj))
 
-    walk(data, "", None)
+    walk(data, "", None, False)
     return out
 
 
 def ini_candidates(text, file_label, extra_re=None):
-    """[(label, value)] for secret-looking keys of an INI file."""
+    """[(label, value)] for secret keys of an INI file (section names inherit)."""
     cp = configparser.ConfigParser(interpolation=None, strict=False)
     cp.read_string(text)
     out = []
-    for section in cp.sections():
-        for key, value in cp.items(section, raw=True):
-            if is_secret_key(key, extra_re) and value and len(value) >= MIN_LEN:
-                out.append((f"{file_label}:[{section}].{key}", value))
+    for si, section in enumerate(cp.sections()):
+        inherited = is_secret_key(section, extra_re)
+        shown = _shown(section, si, extra_re)
+        for ki, (key, value) in enumerate(cp.items(section, raw=True)):
+            if (keep_value(value) and not is_excluded_key(key)
+                    and (inherited or is_secret_key(key, extra_re))):
+                out.append((f"{file_label}:[{shown}].{_shown(key, ki, extra_re)}", value))
     return out
+
+
+def _env_value(raw):
+    raw = raw.strip()
+    if raw[:1] in ("'", '"'):
+        q = raw[0]
+        out, i = [], 1
+        while i < len(raw):
+            c = raw[i]
+            if q == '"' and c == "\\" and i + 1 < len(raw):
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if c == q:
+                return "".join(out)
+            out.append(c)
+            i += 1
+        return raw[1:]  # unterminated quote: take the rest of the line
+    return re.split(r"\s+#", raw, maxsplit=1)[0].rstrip()
+
+
+def env_candidates(text, file_label, extra_re=None):
+    """[(label, value)] for secret keys of a KEY=VALUE (.env) file."""
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export ") or s.startswith("export\t"):
+            s = s[7:].lstrip()
+        if "=" not in s:
+            continue
+        key, raw = s.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", key) or not is_secret_key(key, extra_re):
+            continue
+        value = _env_value(raw)
+        if keep_value(value):
+            out.append((f"{file_label}:{key}", value))
+    return out
+
+
+def _forms(part):
+    """[(suffix, needle)]: the ways a value is commonly written into a log."""
+    forms = [("", part)]
+    up = quote(part, safe="")
+    forms += [(" [urlencoded]", up),
+              (" [urlencoded-lower]", re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), up)),
+              (" [form-encoded]", quote_plus(part, safe=""))]
+    js = json.dumps(part, ensure_ascii=False)[1:-1]
+    ja = json.dumps(part)[1:-1]
+    forms += [(" [json-escaped]", js), (" [json-ascii]", ja),
+              (" [php-json]", ja.replace("/", "\\/")),
+              (" [go-json]", js.replace("&", "\\u0026").replace("<", "\\u003c")
+               .replace(">", "\\u003e"))]
+    return forms
 
 
 def needles_for(candidates):
     """Search strings for candidates: [(label, needle)], deduplicated.
 
-    Each value is searched raw, and URL-encoded and JSON-escaped when those
-    differ (a password inside a connection URL or a JSON log line). A value
-    with line breaks (a PEM key) is searched line by line, since logs are
-    matched per line. Labels of identical values are joined.
+    Each value is searched raw and in the URL, form, JSON, PHP-JSON and
+    Go-JSON encodings that differ from it. A value with line breaks (a PEM
+    key) is searched line by line, since logs are matched per line. Labels
+    of identical needles are joined.
     """
     by_needle = {}
     for label, value in candidates:
@@ -114,19 +218,14 @@ def needles_for(candidates):
             parts = [p for p in parts if len(p) >= MIN_LEN and not p.startswith("-----")]
         for i, part in enumerate(parts):
             base = label if len(parts) == 1 else f"{label}[line {i + 1}]"
-            forms = [(base, part)]
-            enc = quote(part, safe="")
-            if enc != part:
-                forms.append((f"{base} [urlencoded]", enc))
-            esc = json.dumps(part)[1:-1]
-            if esc != part:
-                forms.append((f"{base} [json-escaped]", esc))
-            for lab, needle in forms:
-                if needle in by_needle:
-                    if lab not in by_needle[needle]:
-                        by_needle[needle].append(lab)
-                else:
-                    by_needle[needle] = [lab]
+            for suffix, needle in _forms(part):
+                if suffix and needle == part:
+                    continue
+                lab = base + suffix
+                labels = by_needle.setdefault(needle, [])
+                if lab.split(" [")[0] in [x.split(" [")[0] for x in labels]:
+                    continue  # same value, another encoding that came out identical
+                labels.append(lab)
     return [(",".join(labels), needle) for needle, labels in by_needle.items()]
 
 
@@ -138,7 +237,6 @@ class Matcher:
     def __init__(self, needles):
         self.labels = [lab for lab, _ in needles]
         self.needles = [n for _, n in needles]
-        # longest first so the alternation prefers whole values
         order = sorted(self.needles, key=len, reverse=True)
         self.any_re = re.compile("|".join(re.escape(n) for n in order)) if order else None
 
@@ -155,16 +253,84 @@ class Matcher:
         return self.any_re.sub("[redacted]", text)
 
 
+def re2_problem(expr):
+    """Why expr may match differently in Go RE2 than in Python re, or None.
+
+    The shared subset: literals, classes without POSIX [:name:] forms,
+    \\d \\w \\s \\b (ASCII in RE2; compiled with re.ASCII here), groups (?:),
+    (?P<name>), inline flags i, m, s, greedy and lazy quantifiers, \\A, \\z.
+    Not allowed: other flags (RE2 (?U) is ungreedy, Python's is Unicode),
+    Unicode classes, lookaround, backreferences, atomic groups, possessive
+    quantifiers, {,n}, \\Q..\\E, \\C, and Python's \\Z.
+    Known remaining difference: (?i) folds only ASCII here, all of Unicode
+    in RE2 (e.g. the Kelvin sign); \\s also matches \\v here.
+    """
+    i, n, in_class = 0, len(expr), False
+    while i < n:
+        c = expr[i]
+        if c == "\\":
+            nxt = expr[i + 1:i + 2]
+            if nxt and nxt in "123456789":
+                return "backreference"
+            if nxt in ("p", "P"):
+                return "Unicode class"
+            if nxt in ("Q", "E", "C", "Z", "G", "X", "R", "K"):
+                return f"escape \\{nxt}"
+            i += 2
+            continue
+        if in_class:
+            if expr.startswith("[:", i):
+                return "POSIX class"
+            if c == "]":
+                in_class = False
+            i += 1
+            continue
+        if c == "[":
+            in_class = True
+            i += 1
+            if expr[i:i + 1] == "^":
+                i += 1
+            if expr[i:i + 1] == "]":
+                i += 1
+            continue
+        if c == "(" and expr[i + 1:i + 2] == "?":
+            rest = expr[i + 2:]
+            if not (rest.startswith(":") or rest.startswith("P<")):
+                m = re.match(r"([a-zA-Z]*)(?:-([a-zA-Z]*))?[:)]", rest)
+                if not m or not (m.group(1) or m.group(2)):
+                    return "group type"
+                if set((m.group(1) or "") + (m.group(2) or "")) - set("ims"):
+                    return "inline flag"
+        if c == "{" and expr[i + 1:i + 2] == ",":
+            return "{,n} quantifier"
+        if c in "*+?}" and expr[i + 1:i + 2] == "+":
+            return "possessive quantifier"
+        i += 1
+    return None
+
+
 def compile_filters(entry):
-    """[(type, regex)] from a collect_list entry; ValueError if unusable."""
+    """[(type, regex)] from a collect_list entry; ValueError if not emulable."""
     out = []
-    for f in entry.get("filters") or []:
+    filters = entry.get("filters") or []
+    if not isinstance(filters, list):
+        raise ValueError("filters is not a list")
+    for f in filters:
         ftype = str(f.get("type", "")).lower()
         if ftype not in ("include", "exclude"):
             raise ValueError("unknown filter type")
-        # The agent uses Go RE2 syntax; \z is the only common difference.
-        expr = str(f.get("expression", "")).replace(r"\z", r"\Z")
-        out.append((ftype, re.compile(expr)))
+        expr = f.get("expression", "")
+        if not isinstance(expr, str):
+            raise ValueError("expression is not a string")
+        problem = re2_problem(expr)
+        if problem:
+            raise ValueError("regex outside the RE2/Python subset: " + problem)
+        # RE2's \z is Python's \Z (an escaped backslash before z is left alone)
+        py = re.sub(r"(\\\\)|\\z", lambda m: m.group(1) or r"\Z", expr)
+        try:
+            out.append((ftype, re.compile(py, re.ASCII)))
+        except re.error:
+            raise ValueError("regex does not compile") from None
     return out
 
 
@@ -179,87 +345,169 @@ def passes_filters(text, filters):
     return True
 
 
-def events(lines, start_re=None):
-    """Group lines into agent log events (multi_line_start_pattern)."""
-    if start_re is None:
-        for ln in lines:
-            yield [ln]
-        return
-    current = []
-    for ln in lines:
-        if current and start_re.search(ln):
-            yield current
-            current = []
-        current.append(ln)
-    if current:
-        yield current
+def scan_lines(lines, matcher, filters=()):
+    """(counts per needle index, lines read, lines the agent would ship).
 
-
-def scan_lines(lines, matcher, filters=(), start_re=None):
-    """(counts per needle index, lines read, lines the agent would ship)."""
+    Line endings are stripped first, as the agent does. Callers must not
+    pass filters for entries with multi_line_start_pattern: those events
+    span lines and are not emulated.
+    """
     counts = {}
     total = kept = 0
-    for ev in events(lines, start_re):
-        total += len(ev)
-        if filters and not passes_filters("\n".join(ev), filters):
+    for ln in lines:
+        ln = ln.rstrip("\r\n")
+        total += 1
+        if filters and not passes_filters(ln, filters):
             continue
-        kept += len(ev)
-        for ln in ev:
-            for i in matcher.hits(ln):
-                counts[i] = counts.get(i, 0) + 1
+        kept += 1
+        for i in matcher.hits(ln):
+            counts[i] = counts.get(i, 0) + 1
     return counts, total, kept
 
 
 # ------------------------------------------------------------ agent config
 
 def collect_entries(config):
-    """collect_list entries of a parsed CloudWatch agent config."""
+    """collect_list entries of a parsed agent config, with the logs-level
+    log_stream_name default (else {instance_id}) filled in."""
     try:
-        entries = config["logs"]["logs_collected"]["files"]["collect_list"]
-    except (KeyError, TypeError):
+        logs = config["logs"]
+        entries = logs["logs_collected"]["files"]["collect_list"]
+        default = logs.get("log_stream_name") or "{instance_id}"
+    except (KeyError, TypeError, AttributeError):
         return []
-    return [e for e in entries if isinstance(e, dict) and e.get("file_path")]
+    out = []
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, dict) and "file_path" in e:
+            e = dict(e)
+            e.setdefault("log_stream_name", default)
+            if e["log_stream_name"] in (None, ""):
+                e["log_stream_name"] = default
+            out.append(e)
+    return out
 
 
-def stream_name(entry, instance_id, hostname):
-    name = entry.get("log_stream_name") or "{instance_id}"
-    return (name.replace("{instance_id}", instance_id)
-                .replace("{hostname}", hostname)
-                .replace("{local_hostname}", hostname))
-
-
-def rotated_siblings(path, listdir=os.listdir):
-    """Rotated copies of path (path.1, path.2.gz, path-20261225)."""
-    d, base = os.path.split(path)
-    rx = re.compile(re.escape(base) + ROTATED_RE)
+def imds(path, timeout=2):
+    """An EC2 instance metadata value (IMDSv2), or "" when unavailable."""
+    import urllib.request
+    base = "http://169.254.169.254/latest/"
     try:
-        names = listdir(d or ".")
-    except OSError:
-        return []
-    return sorted(os.path.join(d, n) for n in names if rx.fullmatch(n))
+        req = urllib.request.Request(base + "api/token", method="PUT", headers={
+            "X-aws-ec2-metadata-token-ttl-seconds": "60"})
+        token = urllib.request.urlopen(req, timeout=timeout).read().decode()
+        req = urllib.request.Request(base + "meta-data/" + path,
+                                     headers={"X-aws-ec2-metadata-token": token})
+        return urllib.request.urlopen(req, timeout=timeout).read().decode().strip()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
-def open_lines(path):
+class Identity:
+    """Values for the agent's stream name placeholders; IMDS only on demand."""
+
+    def __init__(self, instance_id, hostname, imds=imds):
+        self.instance_id = instance_id
+        self.hostname = hostname
+        self._imds = imds
+        self._cache = {}
+
+    def meta(self, path):
+        if path not in self._cache:
+            self._cache[path] = self._imds(path)
+        return self._cache[path]
+
+
+def stream_name(entry, ident):
+    name = entry.get("log_stream_name")
+    if not isinstance(name, str):
+        raise ValueError("log_stream_name is not a string")
+    name = name.replace("{instance_id}", ident.instance_id).replace("{hostname}", ident.hostname)
+    if "{local_hostname}" in name:
+        name = name.replace("{local_hostname}", ident.meta("local-hostname") or "{local_hostname}")
+    if "{ip_address}" in name:
+        name = name.replace("{ip_address}", ident.meta("local-ipv4") or "{ip_address}")
+    return name
+
+
+def agent_glob(pattern, want_dirs=False):
+    """Paths matching pattern like the agent's glob: `*` matches dotfiles,
+    `**` matches any number of directories."""
+    if not MAGIC_RE.search(pattern):
+        ok = os.path.isdir(pattern) if want_dirs else os.path.isfile(pattern)
+        return [pattern] if ok else []
+    parts = pattern.split("/")
+    paths = ["/" if pattern.startswith("/") else "."]
+    for part in parts[1:] if pattern.startswith("/") else parts:
+        new = []
+        for base in paths:
+            if part == "**":
+                for root, dirs, _files in os.walk(base):
+                    new.append(root)
+            elif MAGIC_RE.search(part):
+                try:
+                    names = os.listdir(base)
+                except OSError:
+                    continue
+                pat = part.replace("**", "*")
+                new += [os.path.join(base, nm) for nm in names if fnmatch.fnmatchcase(nm, pat)]
+            elif part:
+                p = os.path.join(base, part)
+                if os.path.lexists(p):
+                    new.append(p)
+            else:
+                new.append(base)
+        paths = new
+    check = os.path.isdir if want_dirs else os.path.isfile
+    return sorted({os.path.normpath(p) for p in paths if check(p)})
+
+
+def rotated_for(pattern):
+    """Rotated copies (x.1, x.2.gz, x-20261225) of files pattern matches or
+    matched, whether or not the live file still exists."""
+    d, base = os.path.split(pattern)
+    dirs = agent_glob(d, want_dirs=True) if MAGIC_RE.search(d) else [d]
+    base = base.replace("**", "*")
+    out = []
+    for dd in dirs:
+        try:
+            names = os.listdir(dd or ".")
+        except OSError:
+            continue
+        for nm in names:
+            m = ROTATED_RE.fullmatch(nm)
+            if m and fnmatch.fnmatchcase(m.group(1), base):
+                p = os.path.join(dd, nm)
+                if os.path.isfile(p):
+                    out.append(p)
+    return sorted(out)
+
+
+def open_lines(path, encoding="utf-8"):
     if path.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
-    return open(path, "r", encoding="utf-8", errors="replace")
+        return gzip.open(path, "rt", encoding=encoding, errors="replace", newline="\n")
+    # split on \n only, like the agent; scan_lines strips a trailing \r
+    return open(path, "r", encoding=encoding, errors="replace", newline="\n")
 
 
 # ------------------------------------------------------------------ output
+
+# Lines in print order; lines of the first group are never dropped.
+ESSENTIAL = ("SUMMARY", "SHIPPED", "UNCHECKED", "ERROR", "SOURCE")
+ORDER = ESSENTIAL + ("JOURNAL", "INFO", "SCANNED", "CANDIDATES", "CANDIDATE")
+
 
 class Report:
     def __init__(self, matcher, out=None):
         self.matcher = matcher
         self.out = out or sys.stdout
+        self.lines = []
         self.shipped_hits = 0
         self.journal_hits = 0
         self.unchecked = 0
         self.sources = 0
 
     def emit(self, *fields):
-        line = "\t".join(self.matcher.redact(f) for f in fields)
-        self.out.write(line + "\n")
-        self.out.flush()
+        self.lines.append("\t".join(self.matcher.redact(f) for f in fields))
 
     def unchecked_source(self, source, reason):
         self.unchecked += 1
@@ -270,6 +518,26 @@ class Report:
             self.shipped_hits += counts[i]
             self.emit("SHIPPED", self.matcher.labels[i], source, str(counts[i]))
 
+    def render(self, budget=OUTPUT_BUDGET):
+        """Lines in ORDER, essential ones always, others while they fit, then END."""
+        rank = {k: i for i, k in enumerate(ORDER)}
+        ordered = sorted(self.lines, key=lambda ln: rank.get(ln.split("\t", 1)[0], len(ORDER)))
+        out, size, omitted = [], 0, 0
+        reserve = 40  # the END line
+        for ln in ordered:
+            essential = ln.split("\t", 1)[0] in ESSENTIAL
+            if essential or size + len(ln) + 1 + reserve <= budget:
+                out.append(ln)
+                size += len(ln) + 1
+            else:
+                omitted += 1
+        out.append(f"END\tlines={len(out)}\tomitted={omitted}")
+        return "\n".join(out) + "\n"
+
+    def flush(self):
+        self.out.write(self.render())
+        self.out.flush()
+
 
 # -------------------------------------------------------------------- run
 
@@ -277,31 +545,26 @@ def load_candidates(args, problem, extra_re):
     """([(label, value)], files read). problem(path, reason) records a file
     that should have been read and was not."""
     candidates, files_read = [], 0
-    json_files = []
-    for root, _dirs, files in os.walk(args.secrets_dir):
-        json_files += [os.path.join(root, f) for f in files if f.endswith(".json")]
-    ini_files = [p for p in AUTO_INI_FILES if os.path.isfile(p)] if args.auto_ini else []
-    for patterns, found in ((args.extra_json, json_files), (args.extra_ini, ini_files)):
+    files = []  # (path, format)
+    for root, _dirs, names in os.walk(args.secrets_dir):
+        files += [(os.path.join(root, f), "json") for f in names if f.endswith(".json")]
+    if args.auto_files:
+        files += [(p, fmt) for p, fmt in AUTO_FILES if os.path.isfile(p)]
+    for fmt, patterns in (("json", args.extra_json), ("ini", args.extra_ini),
+                          ("env", args.extra_env)):
         for pattern in patterns:
             matches = glob.glob(pattern)
             if not matches:
                 problem(pattern, "extra secrets file not found")
-            found += matches
-    for path in sorted(set(json_files)):
+            files += [(m, fmt) for m in matches]
+    parse = {"json": lambda text, path: json_candidates(json.loads(text), path, extra_re),
+             "ini": lambda text, path: ini_candidates(text, path, extra_re),
+             "env": lambda text, path: env_candidates(text, path, extra_re)}
+    for path, fmt in sorted(set(files)):
         try:
             with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
+                candidates += parse[fmt](fh.read(), path)
         except Exception as e:  # noqa: BLE001 - message could quote file content
-            problem(path, "secrets file unreadable: " + type(e).__name__)
-            continue
-        files_read += 1
-        candidates += json_candidates(data, path, extra_re)
-    for path in sorted(set(ini_files)):
-        try:
-            with open(path, encoding="utf-8") as fh:
-                text = fh.read()
-            candidates += ini_candidates(text, path, extra_re)
-        except Exception as e:  # noqa: BLE001
             problem(path, "secrets file unreadable: " + type(e).__name__)
             continue
         files_read += 1
@@ -328,35 +591,50 @@ def agent_config_paths():
     return paths
 
 
-def scan_file_entries(entries, rep, instance_id, hostname):
-    for entry in entries:
-        # per entry: a file collected by two entries is shipped under both
-        seen = set()
-        group = str(entry.get("log_group_name", ""))
-        stream = stream_name(entry, instance_id, hostname)
+def scan_entry(entry, rep, ident):
+    file_path = entry.get("file_path")
+    if not isinstance(file_path, str) or not file_path:
+        raise ValueError("file_path is not a string")
+    group = entry.get("log_group_name") or file_path
+    stream = stream_name(entry, ident)
+    try:
+        filters = compile_filters(entry)
+    except ValueError as e:
+        rep.unchecked_source(file_path, "filters not emulated: " + str(e))
+        return
+    if filters and entry.get("multi_line_start_pattern"):
+        rep.unchecked_source(file_path, "filters with multi_line_start_pattern not emulated")
+        return
+    encoding = entry.get("encoding") or "utf-8"
+    try:
+        codecs.lookup(encoding)
+    except (LookupError, TypeError):
+        rep.unchecked_source(file_path, "encoding not supported here")
+        return
+    matched = agent_glob(file_path)
+    rep.emit("SOURCE", "file", file_path, str(group), stream, str(len(matched)))
+    # per entry: a file collected by two entries is shipped under both
+    for p in sorted(set(matched) | set(rotated_for(file_path))):
+        rep.sources += 1
         try:
-            filters = compile_filters(entry)
-            mlp = entry.get("multi_line_start_pattern")
-            start_re = re.compile(mlp) if mlp and mlp != "{timestamp_format}" else None
-        except (ValueError, re.error) as e:
-            rep.unchecked_source(entry["file_path"], "filters not emulated: " + type(e).__name__)
+            with open_lines(p, encoding) as fh:
+                counts, total, kept = scan_lines(fh, rep.matcher, filters)
+        except Exception as e:  # noqa: BLE001
+            rep.unchecked_source(p, type(e).__name__)
             continue
-        matched = sorted(glob.glob(entry["file_path"], recursive=True))
-        rep.emit("SOURCE", "file", entry["file_path"], group, stream, str(len(matched)))
-        for path in matched:
-            for p in [path] + rotated_siblings(path):
-                if p in seen or not os.path.isfile(p):
-                    continue
-                seen.add(p)
-                rep.sources += 1
-                try:
-                    with open_lines(p) as fh:
-                        counts, total, kept = scan_lines(fh, rep.matcher, filters, start_re)
-                except Exception as e:  # noqa: BLE001
-                    rep.unchecked_source(p, type(e).__name__)
-                    continue
-                rep.emit("SCANNED", p, f"lines={total}", f"shipped_lines={kept}")
-                rep.shipped(counts, p)
+        if counts:
+            rep.emit("SCANNED", p, f"lines={total}", f"shipped_lines={kept}")
+            rep.shipped(counts, p)
+
+
+def scan_file_entries(entries, rep, ident):
+    for entry in entries:
+        try:
+            scan_entry(entry, rep, ident)
+        except Exception as e:  # noqa: BLE001
+            fp = entry.get("file_path")
+            rep.unchecked_source(fp if isinstance(fp, str) else "collect_list entry",
+                                 "entry not checked: " + type(e).__name__)
 
 
 def run_cmd_lines(cmd):
@@ -367,56 +645,139 @@ def run_cmd_lines(cmd):
     return proc.stdout, proc.wait
 
 
-def docker_awslogs_containers(run=subprocess.run):
-    """[(name, id, group, stream)] of containers using the awslogs driver.
-
-    None when docker is not installed.
-    """
+def list_containers(run=subprocess.run):
+    """(inspect data of awslogs containers, [(source, reason)]); (None, [])
+    when docker is not installed. Each container is inspected on its own, so
+    one that disappears meanwhile is skipped rather than failing the rest."""
+    kw = dict(capture_output=True, stdin=subprocess.DEVNULL, text=True)
     try:
-        ids = run(["docker", "ps", "-aq", "--no-trunc"], capture_output=True,
-                  stdin=subprocess.DEVNULL, text=True, check=True).stdout.split()
+        res = run(["docker", "ps", "-aq", "--no-trunc"], **kw)
     except FileNotFoundError:
-        return None
-    if not ids:
-        return []
-    info = json.loads(run(["docker", "inspect"] + ids, capture_output=True,
-                          stdin=subprocess.DEVNULL, text=True, check=True).stdout)
-    out = []
-    for c in info:
-        log_cfg = (c.get("HostConfig") or {}).get("LogConfig") or {}
-        if log_cfg.get("Type") != "awslogs":
+        return None, []
+    if res.returncode != 0:
+        return [], [("docker", "docker ps failed")]
+    containers, problems = [], []
+    for cid in res.stdout.split():
+        ins = run(["docker", "inspect", cid], **kw)
+        if ins.returncode != 0:
+            still = run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"id={cid}"], **kw)
+            if still.returncode == 0 and not still.stdout.strip():
+                continue  # removed since it was listed: nothing left to ship
+            problems.append(("docker:" + cid[:12], "docker inspect failed"))
             continue
-        opts = log_cfg.get("Config") or {}
-        out.append((c.get("Name", "").lstrip("/"), c.get("Id", ""),
-                    opts.get("awslogs-group", ""), opts.get("awslogs-stream") or c.get("Id", "")))
+        try:
+            c = json.loads(ins.stdout)[0]
+        except (ValueError, IndexError):
+            problems.append(("docker:" + cid[:12], "docker inspect output unreadable"))
+            continue
+        log_cfg = (c.get("HostConfig") or {}).get("LogConfig") or {}
+        if log_cfg.get("Type") == "awslogs":
+            containers.append(c)
+    return containers, problems
+
+
+def render_tag(tag, c):
+    """Docker's log tag template for a container; ValueError if unsupported."""
+    cid = c.get("Id", "")
+    image = c.get("Image", "")
+    values = {"ID": cid[:12], "FullID": cid, "Name": c.get("Name", "").lstrip("/"),
+              "ImageID": image.split(":", 1)[-1][:12], "ImageFullID": image,
+              "ImageName": (c.get("Config") or {}).get("Image", ""), "DaemonName": "docker"}
+
+    def sub(m):
+        if m.group(1) not in values:
+            raise ValueError("unsupported tag field")
+        return values[m.group(1)]
+
+    out = TAG_RE.sub(sub, tag)
+    if "{{" in out:
+        raise ValueError("unsupported tag template")
     return out
 
 
-def scan_docker(rep):
+def awslogs_streams(c):
+    """Stream names a container's awslogs driver writes to: awslogs-stream,
+    else the rendered `tag`, else the full container ID. Docker documents
+    awslogs-stream as overriding tag; when both are set both are reported."""
+    opts = ((c.get("HostConfig") or {}).get("LogConfig") or {}).get("Config") or {}
+    names = []
+    if opts.get("awslogs-stream"):
+        names.append(opts["awslogs-stream"])
+    if opts.get("tag"):
+        names.append(render_tag(opts["tag"], c))
+    return names or [c.get("Id", "")]
+
+
+def _size(text):
+    m = re.fullmatch(r"(\d+)\s*([kmg]?)b?", str(text).strip().lower())
+    if not m:
+        raise ValueError("size")
+    return int(m.group(1)) * {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[m.group(2)]
+
+
+def cache_partial(c):
+    """True when the container's dual-logging cache (what `docker logs` reads
+    for awslogs containers) may have dropped its oldest lines: every rotation
+    slot is in use (cache-max-file, default 5), or with one file it is near
+    cache-max-size (default 20m)."""
+    root = os.path.dirname(c.get("HostnamePath") or "")
+    if not root:
+        return False
+    opts = ((c.get("HostConfig") or {}).get("LogConfig") or {}).get("Config") or {}
+    max_file = int(opts.get("cache-max-file", 5))
+    base = os.path.join(root, "container-cached.log")
+    if max_file <= 1:
+        try:
+            return os.path.getsize(base) >= 0.9 * _size(opts.get("cache-max-size", "20m"))
+        except OSError:
+            return False
+    last = f"{base}.{max_file - 1}"
+    return os.path.exists(last) or os.path.exists(last + ".gz")
+
+
+def scan_docker(rep, run=subprocess.run):
     try:
-        containers = docker_awslogs_containers()
+        containers, problems = list_containers(run)
     except Exception as e:  # noqa: BLE001
         rep.unchecked_source("docker", "could not list containers: " + type(e).__name__)
         return
     if containers is None:
         rep.emit("INFO", "docker not installed")
         return
-    for name, cid, group, stream in containers:
-        rep.emit("SOURCE", "docker", name, group, stream, "1")
+    for source, reason in problems:
+        rep.unchecked_source(source, reason)
+    for c in containers:
+        name = "docker:" + c.get("Name", "").lstrip("/")
+        opts = ((c.get("HostConfig") or {}).get("LogConfig") or {}).get("Config") or {}
+        group = opts.get("awslogs-group", "")
         rep.sources += 1
         try:
-            lines, wait = run_cmd_lines(["docker", "logs", cid])
+            streams = awslogs_streams(c)
+        except ValueError as e:
+            rep.unchecked_source(name, "awslogs tag not emulated: " + str(e))
+            streams = []
+        for s in streams:
+            rep.emit("SOURCE", "docker", name[7:], group, s, "1")
+        try:
+            lines, wait = run_cmd_lines(["docker", "logs", c.get("Id", "")])
             counts, total, _ = scan_lines(lines, rep.matcher)
             rc = wait()
         except Exception as e:  # noqa: BLE001
-            rep.unchecked_source("docker:" + name, type(e).__name__)
+            rep.unchecked_source(name, type(e).__name__)
             continue
-        rep.shipped(counts, "docker:" + name)
+        if counts:
+            rep.emit("SCANNED", name, f"lines={total}", f"shipped_lines={total}")
+        rep.shipped(counts, name)
         if rc != 0:
             # e.g. dual logging disabled: the shipped log cannot be read here
-            rep.unchecked_source("docker:" + name, f"docker logs exit {rc}")
+            rep.unchecked_source(name, f"docker logs exit {rc}")
             continue
-        rep.emit("SCANNED", "docker:" + name, f"lines={total}", f"shipped_lines={total}")
+        try:
+            partial = cache_partial(c)
+        except (ValueError, OSError):
+            partial = True
+        if partial:
+            rep.unchecked_source(name, "local log cache is full; its oldest lines may be gone")
 
 
 def scan_journal(rep):
@@ -443,7 +804,7 @@ def instance_identity():
             iid = fh.read().strip() or iid
     except OSError:
         pass
-    return iid, socket.gethostname()
+    return Identity(iid, socket.gethostname())
 
 
 def parse_args(argv=None):
@@ -453,8 +814,10 @@ def parse_args(argv=None):
                    help="extra JSON secrets file (glob); repeatable")
     p.add_argument("--extra-ini", action="append", default=[],
                    help="extra INI secrets file (glob); repeatable")
-    p.add_argument("--no-auto-ini", dest="auto_ini", action="store_false",
-                   help="do not read known INI secrets files such as zulip-secrets.conf")
+    p.add_argument("--extra-env", action="append", default=[],
+                   help="extra KEY=VALUE (.env) secrets file (glob); repeatable")
+    p.add_argument("--no-auto-files", "--no-auto-ini", dest="auto_files", action="store_false",
+                   help="do not read known secrets files (zulip-secrets.conf, /opt/onyx/.env)")
     p.add_argument("--key-regex", default=None,
                    help="extra regex for secret key names, OR-ed with the built-in one")
     p.add_argument("--agent-config", action="append", default=None,
@@ -464,47 +827,55 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
-def run(args, out=None):
-    out = out or sys.stdout
-    extra_re = re.compile(args.key_regex) if args.key_regex else None
-    problems = []
-    candidates, files_read = load_candidates(
-        args, lambda path, reason: problems.append((path, reason)), extra_re)
-    matcher = Matcher(needles_for(candidates))
-    rep = Report(matcher, out)
-    for path, reason in problems:
-        rep.unchecked_source(path, reason)
-    labels = sorted({lab for lab, _ in candidates})
-    rep.emit("CANDIDATES", str(len(labels)), f"files={files_read}")
-    for lab in labels:
-        rep.emit("CANDIDATE", lab)
-    if not candidates:
-        rep.emit("SUMMARY", "candidates=0", "result=INCOMPLETE",
-                 f"no candidate secrets found under {args.secrets_dir}")
-        return EXIT_INCOMPLETE
-
-    instance_id, hostname = instance_identity()
+def _scan(args, rep, candidates):
+    ident = instance_identity()
     configs = args.agent_config if args.agent_config is not None else agent_config_paths()
     if not configs:
         rep.unchecked_source(AGENT_CONFIG, "no CloudWatch agent config")
-    entries = load_agent_configs(configs, rep)
-    scan_file_entries(entries, rep, instance_id, hostname)
+    scan_file_entries(load_agent_configs(configs, rep), rep, ident)
     scan_docker(rep)
     if args.journal:
         scan_journal(rep)
     if rep.sources == 0:
         rep.unchecked_source("shipped logs", "no shipped log file or awslogs container found")
 
-    if rep.shipped_hits:
-        result, code = "LEAK", EXIT_LEAK
-    elif rep.unchecked:
-        result, code = "INCOMPLETE", EXIT_INCOMPLETE
-    else:
-        result, code = "CLEAN", EXIT_CLEAN
-    rep.emit("SUMMARY", f"candidates={len(labels)}", f"sources={rep.sources}",
-             f"shipped_hits={rep.shipped_hits}", f"journal_hits={rep.journal_hits}",
-             f"unchecked={rep.unchecked}", f"result={result}")
-    return code
+
+def run(args, out=None):
+    out = out or sys.stdout
+    extra_re = re.compile(args.key_regex) if args.key_regex else None
+    problems = []
+    candidates, files_read = load_candidates(
+        args, lambda path, reason: problems.append((path, reason)), extra_re)
+    rep = Report(Matcher(needles_for(candidates)), out)
+    try:
+        for path, reason in problems:
+            rep.unchecked_source(path, reason)
+        labels = sorted({lab for lab, _ in candidates})
+        rep.emit("CANDIDATES", str(len(labels)), f"files={files_read}")
+        for lab in labels:
+            rep.emit("CANDIDATE", lab)
+        if not candidates:
+            rep.emit("SUMMARY", "candidates=0", "result=INCOMPLETE",
+                     f"no candidate secrets found under {args.secrets_dir}")
+            return EXIT_INCOMPLETE
+        aborted = False
+        try:
+            _scan(args, rep, candidates)
+        except Exception as e:  # noqa: BLE001 - keep what was found; never print values
+            rep.emit("ERROR", "check aborted: " + type(e).__name__)
+            aborted = True
+        if rep.shipped_hits:
+            result, code = "LEAK", EXIT_LEAK
+        elif rep.unchecked or aborted:
+            result, code = "INCOMPLETE", EXIT_INCOMPLETE
+        else:
+            result, code = "CLEAN", EXIT_CLEAN
+        rep.emit("SUMMARY", f"candidates={len(labels)}", f"sources={rep.sources}",
+                 f"shipped_hits={rep.shipped_hits}", f"journal_hits={rep.journal_hits}",
+                 f"unchecked={rep.unchecked}", f"result={result}")
+        return code
+    finally:
+        rep.flush()
 
 
 def main(argv=None):
