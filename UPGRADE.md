@@ -37,7 +37,7 @@ Do NOT use this doc for:
 1. **Research** — identify target version, diff dependencies
 2. **Code changes** — bump version in packer script, validate locally
 3. **AMI build (dev)** — build dev AMI for testing, update CDK `AMI_ID`
-4. **Integration test** — `make deploy` → playwright → manual verify → `make destroy` → `make test-main` (taskcat)
+4. **Integration test** — `make deploy` → log leak check → playwright → manual verify → `make destroy` → `make test-main` (taskcat)
 5. **Pre-release** — release branch, CHANGELOG (do NOT merge/tag yet)
 6. **Marketplace submission** — build prod AMI, submit new version via AWS Marketplace Catalog API; wait for SUCCEEDED
 7. **Finalize release** — merge release branch, tag, push; restore dev AMI on `develop`
@@ -331,15 +331,16 @@ Expected: clean synth with the new AMI ID.
 
 ## Phase 4: Integration test
 
-**Success criterion:** Dev stack deploys successfully, basic smoke tests pass, manual verification approved, then `make test-main` taskcat run completes with `CREATE_COMPLETE` in all regions.
+**Success criterion:** Dev stack deploys successfully, the log leak check exits 0, basic smoke tests pass, manual verification approved, then `make test-main` taskcat run completes with `CREATE_COMPLETE` in all regions.
 
-This phase has five sub-steps, in order:
+This phase has six sub-steps, in order:
 
 1. `make deploy` to dev account (single interactive stack, ~20-30 min)
-2. Run playwright smoke tests against that stack
-3. Notify user to manually verify the running site
-4. On approval, `make destroy` to tear down
-5. `make test-main` (taskcat) as the final multi-region regression check
+2. Run the log leak check against that stack (required, must exit 0)
+3. Run playwright smoke tests against that stack
+4. Notify user to manually verify the running site
+5. On approval, `make destroy` to tear down
+6. `make test-main` (taskcat) as the final multi-region regression check
 
 ### 4.1 Deploy the single dev stack
 
@@ -358,6 +359,31 @@ Typical duration: 20-30 minutes.
 > Creating a fresh VPC adds NAT Gateway cost for the duration of the test but avoids this failure mode entirely and matches what taskcat does.
 
 > **Retry after CREATE_FAILED.** CloudFormation leaves the failed stack in `ROLLBACK_COMPLETE`. CDK will refuse to re-deploy until it's deleted: `aws cloudformation delete-stack --stack-name <app>-${USER}` then re-run `make deploy`.
+
+### 4.1.1 Check shipped logs for leaked secrets (required)
+
+Once the dev stack (`oe-patterns-<app>-${USER}`) is `CREATE_COMPLETE`, run (the ASG waits for the instance's user-data signal, so the boot logs are complete by then):
+
+```bash
+python3 ../aws-marketplace-utilities/scripts/log_leak_check.py --stack oe-patterns-<app>-${USER}
+```
+
+with `oe-patterns-dev` credentials. **It must exit 0 before you build the prod AMI (Phase 6).** Exit codes: `0` clean, `1` a stack secret is in a log the stack ships to CloudWatch, `2` the check could not run or could not read a shipped source.
+
+The check never reads Secrets Manager from your machine; the values never leave the instance. It sends a Python program to the stack's running ASG instance(s) with SSM Run Command (`AWS-RunShellScript`). On the instance, the program:
+
+- takes every string in the JSON files under `/opt/oe/patterns/` whose key looks secret (`password`, `secret`, `token`, `private`, `*_key`, `salt`, ...; not `access_key_id` or public keys; 8 characters or more), plus INI secrets files such as `/etc/zulip/zulip-secrets.conf`;
+- counts lines containing each value (raw, URL-encoded and JSON-escaped) in every file the CloudWatch agent config collects, applying each entry's `filters` the way the agent does, and in their rotated copies (`.1`, `.2.gz`, ...);
+- does the same for `docker logs` of containers that use the `awslogs` logging driver;
+- scans the boot journal as information only (`JOURNAL` lines; the journal reaches CloudWatch only through files such as `/var/log/syslog`, which are checked).
+
+It prints only key names, file paths and counts. A `SHIPPED <key> <file> <count>` line is a leak: fix the pattern so the value is never written to that log (stop the tracing or logging, or add an agent `exclude` filter for that line), rebuild the dev AMI and redeploy. Do not ship with a leak, and do not narrow the check to make it pass.
+
+Run it again after manual verification (4.3), before destroying the stack, so logs written while the app was in use (first admin login, password resets, mail) are covered too; that run must also exit 0.
+
+The script also lists the stack's log streams and prints a `WARN unchecked stream` line for each stream no checked instance accounts for, e.g. logs from an instance the ASG has replaced. Those contents were not checked; if the old instance could have logged differently, redeploy and re-run.
+
+Options: `--extra-json GLOB` / `--extra-ini GLOB` add secrets files on the instance; `--key-regex REGEX` adds key names; `--region`; `--timeout-minutes` (default 10). Needs `ssm:SendCommand`, `ssm:GetCommandInvocation`, `ssm:DescribeInstanceInformation` and read access to CloudFormation, Auto Scaling, EC2 and CloudWatch Logs; the instance needs the SSM agent online (the cdk-common ASG role includes `AmazonSSMManagedInstanceCore`).
 
 ### 4.2 Run basic playwright smoke tests
 
@@ -382,7 +408,7 @@ Report the deployed URL to the user and pause for approval:
 - Walk through the primary user flow (post a toot, start a meeting, open a forum topic, etc.).
 - Check for regressions against the prior version's key features.
 
-Do not proceed to 4.4 without explicit user approval.
+Do not proceed to 4.4 without explicit user approval, and do not destroy the stack before 4.1.1 has exited 0.
 
 ### 4.4 Destroy the dev stack
 
@@ -487,6 +513,7 @@ This phase uses the AWS Marketplace Catalog API via `scripts/marketplace.py` (sh
 ### Prerequisites
 
 - **Prod AMI built** — run `AWS_PROFILE=oe-patterns-prod make ami-ec2-build TEMPLATE_VERSION=<version>` (same packer invocation as Phase 3.1, different profile). The Marketplace ingestion role only reads AMIs from the prod account. Update `AMI_ID` in `cdk/<app>/<app>_stack.py` to the new prod AMI ID before running `marketplace-submit` in 6.2.
+- **Log leak check passed** — `log_leak_check.py` (Phase 4.1.1) exited 0 against the dev stack built from the same `packer/` and template. Do not build the prod AMI until it has.
 - **Prod AMI scanned** — run `ami_scan.py <prod-ami-id>` (Phase 3.1.1) with `oe-patterns-prod` credentials. Do not submit while it exits non-zero. Include the REVIEW list in the release review.
 - **Every version needs a new prod AMI, including template-only hotfixes.** Marketplace rejects a version whose AMI ID was used by an earlier version of the product, with `FailureCode: CLIENT_ERROR` / `DUPLICATE_AMI_ID` ("The AMI Id must be different from AMI Id used in other versions of this product"). Seen 2026-12-17 on Pixelfed 2.2.1. Rebuild the prod AMI from the release branch's unchanged `packer/` (this also picks up current OS updates), rather than reusing the previous version's AMI.
 - `marketplace_config.yaml` exists in the repo root. Required fields:
@@ -714,6 +741,8 @@ AWS_PROFILE=oe-patterns-test terraform test -verbose
 ```
 
 `terraform test` actually deploys the stack to the `oe-patterns-test` account (~20-40 min). See the troubleshooting section for common test-account issues (expired cert, RDS snapshot quota, stuck CF stacks).
+
+**Log leak check (required when a module stack is up).** `terraform test` destroys its stack as soon as the assertions pass, so there is usually nothing to check, and Phase 4.1.1 already checked the same template and AMI. If a module-deployed stack is up in `oe-patterns-test` (a `terraform apply` with the test variables, or a destroy that failed), run `log_leak_check.py --stack <stack_name>` against it with `oe-patterns-test` credentials and require exit 0 before releasing the module.
 
 ### 8.4 Release the module
 
