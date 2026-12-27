@@ -1,5 +1,7 @@
 # Unreleased
 
+# 1.14.0
+
 - scripts/log_leak_check.py: YAML secrets files. New `--extra-yaml GLOB`, and Discourse's `/var/discourse/containers/app.yml` (DB, S3 and SMTP credentials under `env:`) is read automatically. YAML is parsed with `yaml.safe_load` and walked like JSON (secret key names, parents' names inherited, values of 8+ characters). The on-instance program uses PyYAML, which cloud-init installs on every pattern AMI; if it is missing, the file is reported UNCHECKED and the result is INCOMPLETE, never CLEAN.
 
 # 1.13.0
