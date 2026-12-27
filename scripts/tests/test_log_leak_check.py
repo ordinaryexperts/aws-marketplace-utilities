@@ -51,11 +51,18 @@ def test_remote_args():
         "--extra-json", "/a.json", "--extra-ini", "/z.conf", "--extra-env", "/opt/x/.env",
         "--key-regex", "lic", "--no-journal"]
     assert lib.remote_args() == []
+    assert lib.remote_args(extra_yaml=["/var/discourse/containers/app.yml"]) == [
+        "--extra-yaml", "/var/discourse/containers/app.yml"]
 
 
 def test_cli_passes_extra_env():
     args = cli.parse_args(["--stack", "s", "--extra-env", "/opt/onyx/.env"])
     assert args.extra_env == ["/opt/onyx/.env"]
+
+
+def test_cli_passes_extra_yaml():
+    args = cli.parse_args(["--stack", "s", "--extra-yaml", "/srv/app.yml"])
+    assert args.extra_yaml == ["/srv/app.yml"]
 
 
 def test_filter_output_suppresses_unknown_lines():

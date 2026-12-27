@@ -3,13 +3,16 @@
 
 log_leak_check.py sends this file to a pattern instance with SSM Run Command
 (AWS-RunShellScript, `python3 - ARGS` with the program on stdin) and it runs
-there as root. It only uses the Python 3 standard library.
+there as root. It uses the Python 3 standard library, plus PyYAML (which
+cloud-init installs on every pattern AMI) for YAML secrets files.
 
 1. Candidate secret values come from every JSON file under /opt/oe/patterns
    (string leaves whose key name, or a parent's, looks secret; 8 or more
    characters; never an AWS access key ID), from known secrets files such as
-   /etc/zulip/zulip-secrets.conf (INI) and /opt/onyx/.env (KEY=VALUE), and
-   from --extra-json / --extra-ini / --extra-env files.
+   /etc/zulip/zulip-secrets.conf (INI), /opt/onyx/.env (KEY=VALUE) and
+   /var/discourse/containers/app.yml (YAML), and from --extra-json /
+   --extra-ini / --extra-env / --extra-yaml files. Without PyYAML a YAML
+   file is reported UNCHECKED, so the result is INCOMPLETE, never CLEAN.
 2. Shipped sources are the files the CloudWatch agent config collects (with
    the entry's include/exclude filters applied, as the agent does), their
    rotated copies, and the `docker logs` output of containers that use the
@@ -47,11 +50,20 @@ import subprocess
 import sys
 from urllib.parse import quote, quote_plus
 
+try:
+    import yaml as _yaml
+except ImportError:  # the program still runs; YAML files are then UNCHECKED
+    _load_yaml = None
+else:
+    def _load_yaml(text):
+        return _yaml.safe_load(text)
+
 SECRETS_DIR = "/opt/oe/patterns"
 AGENT_CONFIG = "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json"
 AGENT_CONFIG_DIR = "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.d"
 # Secrets files read when present: (path, format)
-AUTO_FILES = (("/etc/zulip/zulip-secrets.conf", "ini"), ("/opt/onyx/.env", "env"))
+AUTO_FILES = (("/etc/zulip/zulip-secrets.conf", "ini"), ("/opt/onyx/.env", "env"),
+              ("/var/discourse/containers/app.yml", "yaml"))
 MIN_LEN = 8
 OUTPUT_BUDGET = 22000
 
@@ -541,6 +553,12 @@ class Report:
 
 # -------------------------------------------------------------------- run
 
+def yaml_candidates(text, file_label, extra_re=None):
+    """[(label, value)] for secret string leaves of a YAML file (as for JSON)."""
+    data = _load_yaml(text)
+    return [] if data is None else json_candidates(data, file_label, extra_re)
+
+
 def load_candidates(args, problem, extra_re):
     """([(label, value)], files read). problem(path, reason) records a file
     that should have been read and was not."""
@@ -551,7 +569,7 @@ def load_candidates(args, problem, extra_re):
     if args.auto_files:
         files += [(p, fmt) for p, fmt in AUTO_FILES if os.path.isfile(p)]
     for fmt, patterns in (("json", args.extra_json), ("ini", args.extra_ini),
-                          ("env", args.extra_env)):
+                          ("env", args.extra_env), ("yaml", args.extra_yaml)):
         for pattern in patterns:
             matches = glob.glob(pattern)
             if not matches:
@@ -559,8 +577,12 @@ def load_candidates(args, problem, extra_re):
             files += [(m, fmt) for m in matches]
     parse = {"json": lambda text, path: json_candidates(json.loads(text), path, extra_re),
              "ini": lambda text, path: ini_candidates(text, path, extra_re),
-             "env": lambda text, path: env_candidates(text, path, extra_re)}
+             "env": lambda text, path: env_candidates(text, path, extra_re),
+             "yaml": lambda text, path: yaml_candidates(text, path, extra_re)}
     for path, fmt in sorted(set(files)):
+        if fmt == "yaml" and _load_yaml is None:
+            problem(path, "secrets file unreadable: PyYAML not available")
+            continue
         try:
             with open(path, encoding="utf-8") as fh:
                 candidates += parse[fmt](fh.read(), path)
@@ -816,8 +838,11 @@ def parse_args(argv=None):
                    help="extra INI secrets file (glob); repeatable")
     p.add_argument("--extra-env", action="append", default=[],
                    help="extra KEY=VALUE (.env) secrets file (glob); repeatable")
+    p.add_argument("--extra-yaml", action="append", default=[],
+                   help="extra YAML secrets file (glob); repeatable")
     p.add_argument("--no-auto-files", "--no-auto-ini", dest="auto_files", action="store_false",
-                   help="do not read known secrets files (zulip-secrets.conf, /opt/onyx/.env)")
+                   help="do not read known secrets files (zulip-secrets.conf, /opt/onyx/.env, "
+                        "Discourse app.yml)")
     p.add_argument("--key-regex", default=None,
                    help="extra regex for secret key names, OR-ed with the built-in one")
     p.add_argument("--agent-config", action="append", default=None,

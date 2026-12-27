@@ -32,7 +32,8 @@ def read_program(path=REMOTE_PROGRAM):
         return fh.read()
 
 
-def remote_args(extra_json=(), extra_ini=(), key_regex=None, journal=True, extra_env=()):
+def remote_args(extra_json=(), extra_ini=(), key_regex=None, journal=True, extra_env=(),
+                extra_yaml=()):
     args = []
     for p in extra_json:
         args += ["--extra-json", p]
@@ -40,6 +41,8 @@ def remote_args(extra_json=(), extra_ini=(), key_regex=None, journal=True, extra
         args += ["--extra-ini", p]
     for p in extra_env:
         args += ["--extra-env", p]
+    for p in extra_yaml:
+        args += ["--extra-yaml", p]
     if key_regex:
         args += ["--key-regex", key_regex]
     if not journal:
