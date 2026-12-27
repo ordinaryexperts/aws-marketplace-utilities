@@ -577,6 +577,68 @@ def test_extra_env(instance, tmp_path):
     assert ".env:POSTGRES_PASSWORD" in out
 
 
+DISCOURSE_APP_YML = """\
+templates:
+  - "templates/web.template.yml"
+params:
+  version: v2026.7.8
+env:
+  LANG: en_US.UTF-8
+  DISCOURSE_DB_USERNAME: "discourse"
+  DISCOURSE_DB_PASSWORD: "Dc-DbPass-123456"
+  DISCOURSE_S3_ACCESS_KEY_ID: "%s"
+  DISCOURSE_S3_SECRET_ACCESS_KEY: 'Dc/S3+Secret=abcdef'
+  DISCOURSE_SMTP_PORT: 587
+  DISCOURSE_SMTP_PASSWORD: Dc-SmtpPass-7890
+  # DISCOURSE_MAXMIND_LICENSE_KEY: commented-out-1
+  DISCOURSE_REDIS_PASSWORD: short
+hooks:
+  after_code:
+    - exec:
+        cd: $home/plugins
+        cmd:
+          - git clone https://github.com/discourse/docker_manager.git
+""" % AKID
+
+
+def test_yaml_candidates():
+    got = dict(r.yaml_candidates(DISCOURSE_APP_YML, "/var/discourse/containers/app.yml"))
+    assert got == {
+        "/var/discourse/containers/app.yml:#2.DISCOURSE_DB_PASSWORD": "Dc-DbPass-123456",
+        "/var/discourse/containers/app.yml:#2.DISCOURSE_S3_SECRET_ACCESS_KEY":
+            "Dc/S3+Secret=abcdef",
+        "/var/discourse/containers/app.yml:#2.DISCOURSE_SMTP_PASSWORD": "Dc-SmtpPass-7890",
+    }
+
+
+def test_yaml_candidates_empty_document():
+    assert r.yaml_candidates("", "/x.yml") == []
+
+
+def test_discourse_app_yml_is_an_auto_file():
+    assert ("/var/discourse/containers/app.yml", "yaml") in r.AUTO_FILES
+
+
+def test_extra_yaml(instance, tmp_path):
+    app = tmp_path / "app.yml"
+    app.write_text(DISCOURSE_APP_YML)
+    with open(instance.logs / "app.log", "a") as fh:
+        fh.write("smtp auth Dc-SmtpPass-7890 rejected\n")
+    code, out = instance("--extra-yaml", str(app))
+    assert code == 1
+    assert "Dc-SmtpPass-7890" not in out
+    assert "app.yml:#2.DISCOURSE_SMTP_PASSWORD" in out
+
+
+def test_yaml_without_pyyaml_is_unchecked(instance, tmp_path, monkeypatch):
+    app = tmp_path / "app.yml"
+    app.write_text(DISCOURSE_APP_YML)
+    monkeypatch.setattr(r, "_load_yaml", None)
+    code, out = instance("--extra-yaml", str(app))
+    assert code == 2
+    assert "UNCHECKED" in out and "PyYAML not available" in out
+
+
 def test_main_never_prints_exception_messages(monkeypatch, capsys):
     def boom(args, out=None):
         raise RuntimeError(f"value was {DB_PW}")
