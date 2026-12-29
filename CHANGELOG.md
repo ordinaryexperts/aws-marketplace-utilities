@@ -1,5 +1,7 @@
 # Unreleased
 
+- scripts/log_leak_check.py: plain-text whole-file secrets. New `--extra-text GLOB`, and under `/opt/oe/patterns` a `*.txt` file is read automatically when its stem (with `-` as `_`) is a secret key name, so Drupal's `hash_salt` in `salt.txt` (written without a newline) is found, while `hostname.txt`, `secret-arn.txt` and `*-secret-name.txt` are not. The whole file, less trailing CR/LF, is one value (label `<file>:(file)`); a multi-line file gives one value per line (`<file>:#<line>`), since logs are matched line by line. Values must pass the usual filter (8+ characters, not an AWS access key ID). Values are never printed.
+
 # 1.14.0
 
 - scripts/log_leak_check.py: YAML secrets files. New `--extra-yaml GLOB`, and Discourse's `/var/discourse/containers/app.yml` (DB, S3 and SMTP credentials under `env:`) is read automatically. YAML is parsed with `yaml.safe_load` and walked like JSON (secret key names, parents' names inherited, values of 8+ characters). The on-instance program uses PyYAML, which cloud-init installs on every pattern AMI; if it is missing, the file is reported UNCHECKED and the result is INCOMPLETE, never CLEAN.

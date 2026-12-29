@@ -33,7 +33,7 @@ def read_program(path=REMOTE_PROGRAM):
 
 
 def remote_args(extra_json=(), extra_ini=(), key_regex=None, journal=True, extra_env=(),
-                extra_yaml=()):
+                extra_yaml=(), extra_text=()):
     args = []
     for p in extra_json:
         args += ["--extra-json", p]
@@ -43,6 +43,8 @@ def remote_args(extra_json=(), extra_ini=(), key_regex=None, journal=True, extra
         args += ["--extra-env", p]
     for p in extra_yaml:
         args += ["--extra-yaml", p]
+    for p in extra_text:
+        args += ["--extra-text", p]
     if key_regex:
         args += ["--key-regex", key_regex]
     if not journal:
