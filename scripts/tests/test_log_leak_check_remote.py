@@ -639,6 +639,116 @@ def test_yaml_without_pyyaml_is_unchecked(instance, tmp_path, monkeypatch):
     assert "UNCHECKED" in out and "PyYAML not available" in out
 
 
+SALT = "Zk3-hash-salt_0123456789abcdef"
+
+
+def test_text_candidates_single_line():
+    assert r.text_candidates(SALT, "/opt/oe/patterns/drupal/salt.txt") == [
+        ("/opt/oe/patterns/drupal/salt.txt:(file)", SALT)]
+
+
+def test_text_candidates_trailing_newline_is_removed():
+    assert r.text_candidates(SALT + "\n", "f") == [("f:(file)", SALT)]
+    assert r.text_candidates(SALT + "\r\n", "f") == [("f:(file)", SALT)]
+
+
+def test_text_candidates_multi_line_is_matched_line_by_line():
+    pem = "-----BEGIN KEY-----\r\nAbCdEfGhIjKlMnOp\r\n  QrStUvWxYz012345  \r\nshort\r\n"
+    assert r.text_candidates(pem, "k.txt") == [
+        ("k.txt:#2", "AbCdEfGhIjKlMnOp"),
+        ("k.txt:#3", "QrStUvWxYz012345"),
+    ]
+
+
+def test_text_candidates_pem_armour_lines_are_not_candidates():
+    pem = ("-----BEGIN RSA PRIVATE KEY-----\nAbCdEfGhIjKlMnOp\nQrStUvWxYz012345\n"
+           "-----END RSA PRIVATE KEY-----\n")
+    assert r.text_candidates(pem, "k.pem.txt") == [
+        ("k.pem.txt:#2", "AbCdEfGhIjKlMnOp"),
+        ("k.pem.txt:#3", "QrStUvWxYz012345"),
+    ]
+
+
+def test_text_candidates_short_value_is_dropped():
+    assert r.text_candidates("1234567", "f") == []
+    assert r.text_candidates("1234567\n", "f") == []
+    assert r.text_candidates("", "f") == []
+
+
+def test_text_candidates_access_key_id_is_dropped():
+    assert r.text_candidates(AKID, "f") == []
+    assert r.text_candidates(f"{AKID}\n{SALT}\n", "f") == [("f:#2", SALT)]
+
+
+def test_text_file_discovery_by_stem():
+    for name in ("salt.txt", "hash-salt.txt", "admin_password.txt", "jwt-secret.txt"):
+        assert r.is_text_secrets_file(f"/s/{name}"), name
+    for name in ("hostname.txt", "cloudfront.txt", "secret-arn.txt", "secret-name.txt",
+                 "db-secret-arn.txt", "rabbitmq-secret-name.txt", "instance-secret-arn.txt",
+                 "salt.json", "salt"):
+        assert not r.is_text_secrets_file(f"/s/{name}"), name
+
+
+def test_salt_txt_is_found_automatically(instance):
+    sub = instance.sec / "drupal"
+    sub.mkdir()
+    (sub / "salt.txt").write_text(SALT)                 # no newline, as jq -j writes it
+    (instance.sec / "hostname.txt").write_text("host-name-1234567")
+    with open(instance.logs / "app.log", "a") as fh:
+        fh.write(f"hash_salt={SALT} host-name-1234567\n")
+    code, out = instance()
+    assert code == 1
+    assert SALT not in out
+    assert re.search(r"SHIPPED\t\S*drupal/salt.txt:\(file\)\t\S*app.log\t1", out)
+    assert "hostname.txt" not in out
+
+
+def test_pem_begin_line_in_a_log_is_not_a_leak(instance):
+    (instance.sec / "private-key.txt").write_text(
+        "-----BEGIN PRIVATE KEY-----\nAbCdEfGhIjKlMnOpQrSt\n-----END PRIVATE KEY-----\n")
+    with open(instance.logs / "app.log", "a") as fh:
+        fh.write("loading -----BEGIN PRIVATE KEY----- from disk\n")
+    code, out = instance()
+    assert code == 0
+    assert "SHIPPED" not in out and "result=CLEAN" in out
+    with open(instance.logs / "app.log", "a") as fh:
+        fh.write("body AbCdEfGhIjKlMnOpQrSt\n")
+    code, out = instance()
+    assert code == 1 and "private-key.txt:#2" in out and "AbCdEfGhIjKlMnOpQrSt" not in out
+
+
+def test_salt_txt_not_in_logs_is_clean(instance):
+    (instance.sec / "salt.txt").write_text(SALT)
+    code, out = instance()
+    assert code == 0 and SALT not in out
+
+
+def test_non_secret_text_files_are_not_candidates(instance):
+    (instance.sec / "secret-name.txt").write_text("a-secret-name-12345")
+    with open(instance.logs / "app.log", "a") as fh:
+        fh.write("a-secret-name-12345\n")
+    code, out = instance()
+    assert code == 0
+    assert "secret-name.txt" not in out
+
+
+def test_extra_text(instance, tmp_path):
+    key = tmp_path / "token.dat"
+    key.write_text("Tok-Value-9876543210\n")
+    with open(instance.logs / "app.log", "a") as fh:
+        fh.write("auth Tok-Value-9876543210 failed\n")
+    code, out = instance("--extra-text", str(key))
+    assert code == 1
+    assert "Tok-Value-9876543210" not in out
+    assert "token.dat:(file)" in out
+
+
+def test_extra_text_missing_glob_is_incomplete(instance):
+    code, out = instance("--extra-text", "/nonexistent/salt.txt")
+    assert code == 2
+    assert "extra secrets file not found" in out
+
+
 def test_main_never_prints_exception_messages(monkeypatch, capsys):
     def boom(args, out=None):
         raise RuntimeError(f"value was {DB_PW}")

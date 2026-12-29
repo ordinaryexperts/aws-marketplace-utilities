@@ -53,6 +53,7 @@ def test_remote_args():
     assert lib.remote_args() == []
     assert lib.remote_args(extra_yaml=["/var/discourse/containers/app.yml"]) == [
         "--extra-yaml", "/var/discourse/containers/app.yml"]
+    assert lib.remote_args(extra_text=["/srv/salt.txt"]) == ["--extra-text", "/srv/salt.txt"]
 
 
 def test_cli_passes_extra_env():
@@ -63,6 +64,11 @@ def test_cli_passes_extra_env():
 def test_cli_passes_extra_yaml():
     args = cli.parse_args(["--stack", "s", "--extra-yaml", "/srv/app.yml"])
     assert args.extra_yaml == ["/srv/app.yml"]
+
+
+def test_cli_passes_extra_text():
+    args = cli.parse_args(["--stack", "s", "--extra-text", "/srv/salt.txt"])
+    assert args.extra_text == ["/srv/salt.txt"]
 
 
 def test_filter_output_suppresses_unknown_lines():
