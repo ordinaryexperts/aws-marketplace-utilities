@@ -1,6 +1,6 @@
 # Unreleased
 
-- scripts/log_leak_check.py: plain-text whole-file secrets. New `--extra-text GLOB`, and under `/opt/oe/patterns` a `*.txt` file is read automatically when its stem (with `-` as `_`) is a secret key name, so Drupal's `hash_salt` in `salt.txt` (written without a newline) is found, while `hostname.txt`, `secret-arn.txt` and `*-secret-name.txt` are not. The whole file, less trailing CR/LF, is one value (label `<file>:(file)`); a multi-line file gives one value per line (`<file>:#<line>`), since logs are matched line by line. Values must pass the usual filter (8+ characters, not an AWS access key ID). Values are never printed.
+- scripts/log_leak_check.py: plain-text whole-file secrets. New `--extra-text GLOB`, and under `/opt/oe/patterns` a `*.txt` file is read automatically when its stem (with `-` as `_`) is a secret key name, so Drupal's `hash_salt` in `salt.txt` (written without a newline) is found, while `hostname.txt`, `secret-arn.txt` and `*-secret-name.txt` are not. The whole file, less trailing CR/LF, is one value (label `<file>:(file)`); a multi-line file gives one value per line (`<file>:#<line>`), since logs are matched line by line. Values must pass the usual filter (8+ characters, not an AWS access key ID). PEM `-----BEGIN/END ...-----` armour lines are skipped, since only the body is secret. Values are never printed.
 
 # 1.14.0
 

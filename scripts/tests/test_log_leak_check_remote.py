@@ -655,9 +655,17 @@ def test_text_candidates_trailing_newline_is_removed():
 def test_text_candidates_multi_line_is_matched_line_by_line():
     pem = "-----BEGIN KEY-----\r\nAbCdEfGhIjKlMnOp\r\n  QrStUvWxYz012345  \r\nshort\r\n"
     assert r.text_candidates(pem, "k.txt") == [
-        ("k.txt:#1", "-----BEGIN KEY-----"),
         ("k.txt:#2", "AbCdEfGhIjKlMnOp"),
         ("k.txt:#3", "QrStUvWxYz012345"),
+    ]
+
+
+def test_text_candidates_pem_armour_lines_are_not_candidates():
+    pem = ("-----BEGIN RSA PRIVATE KEY-----\nAbCdEfGhIjKlMnOp\nQrStUvWxYz012345\n"
+           "-----END RSA PRIVATE KEY-----\n")
+    assert r.text_candidates(pem, "k.pem.txt") == [
+        ("k.pem.txt:#2", "AbCdEfGhIjKlMnOp"),
+        ("k.pem.txt:#3", "QrStUvWxYz012345"),
     ]
 
 
@@ -693,6 +701,20 @@ def test_salt_txt_is_found_automatically(instance):
     assert SALT not in out
     assert re.search(r"SHIPPED\t\S*drupal/salt.txt:\(file\)\t\S*app.log\t1", out)
     assert "hostname.txt" not in out
+
+
+def test_pem_begin_line_in_a_log_is_not_a_leak(instance):
+    (instance.sec / "private-key.txt").write_text(
+        "-----BEGIN PRIVATE KEY-----\nAbCdEfGhIjKlMnOpQrSt\n-----END PRIVATE KEY-----\n")
+    with open(instance.logs / "app.log", "a") as fh:
+        fh.write("loading -----BEGIN PRIVATE KEY----- from disk\n")
+    code, out = instance()
+    assert code == 0
+    assert "SHIPPED" not in out and "result=CLEAN" in out
+    with open(instance.logs / "app.log", "a") as fh:
+        fh.write("body AbCdEfGhIjKlMnOpQrSt\n")
+    code, out = instance()
+    assert code == 1 and "private-key.txt:#2" in out and "AbCdEfGhIjKlMnOpQrSt" not in out
 
 
 def test_salt_txt_not_in_logs_is_clean(instance):

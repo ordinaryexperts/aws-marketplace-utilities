@@ -564,18 +564,22 @@ def yaml_candidates(text, file_label, extra_re=None):
     return [] if data is None else json_candidates(data, file_label, extra_re)
 
 
+# PEM armour lines are public framing, not secret: only the body is.
+PEM_ARMOUR_RE = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]+-----")
+
+
 def text_candidates(text, file_label):
     """[(label, value)] for a plain-text secrets file: the whole file, less
     trailing CR/LF, is one value. A multi-line file gives one candidate per
     line, because lines are matched one at a time (a PEM key is findable
-    only line by line)."""
+    only line by line). PEM BEGIN/END armour lines are skipped."""
     text = text.rstrip("\r\n")
     if "\n" not in text:
         return [(f"{file_label}:(file)", text)] if keep_value(text) else []
     out = []
     for n, line in enumerate(text.split("\n"), 1):
         line = line.strip()
-        if keep_value(line):
+        if keep_value(line) and not PEM_ARMOUR_RE.fullmatch(line):
             out.append((f"{file_label}:#{n}", line))
     return out
 
@@ -875,7 +879,8 @@ def parse_args(argv=None):
                    help="extra plain-text whole-file secrets file (glob); repeatable")
     p.add_argument("--no-auto-files", "--no-auto-ini", dest="auto_files", action="store_false",
                    help="do not read known secrets files (zulip-secrets.conf, /opt/onyx/.env, "
-                        "Discourse app.yml)")
+                        "Discourse app.yml); *.json and *.txt secrets under the secrets dir "
+                        "are always read")
     p.add_argument("--key-regex", default=None,
                    help="extra regex for secret key names, OR-ed with the built-in one")
     p.add_argument("--agent-config", action="append", default=None,
