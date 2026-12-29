@@ -11,8 +11,13 @@ cloud-init installs on every pattern AMI) for YAML secrets files.
    characters; never an AWS access key ID), from known secrets files such as
    /etc/zulip/zulip-secrets.conf (INI), /opt/onyx/.env (KEY=VALUE) and
    /var/discourse/containers/app.yml (YAML), and from --extra-json /
-   --extra-ini / --extra-env / --extra-yaml files. Without PyYAML a YAML
-   file is reported UNCHECKED, so the result is INCOMPLETE, never CLEAN.
+   --extra-ini / --extra-env / --extra-yaml / --extra-text files. Plain-text
+   whole-file secrets (Drupal's hash_salt in salt.txt) are read from every
+   *.txt file under /opt/oe/patterns whose stem, with '-' as '_', is a
+   secret key name (salt.txt yes; hostname.txt, secret-arn.txt no); a text
+   file is one value, or one value per line when it has several lines.
+   Without PyYAML a YAML file is reported UNCHECKED, so the result is
+   INCOMPLETE, never CLEAN.
 2. Shipped sources are the files the CloudWatch agent config collects (with
    the entry's include/exclude filters applied, as the agent does), their
    rotated copies, and the `docker logs` output of containers that use the
@@ -559,6 +564,32 @@ def yaml_candidates(text, file_label, extra_re=None):
     return [] if data is None else json_candidates(data, file_label, extra_re)
 
 
+# PEM armour lines are public framing, not secret: only the body is.
+PEM_ARMOUR_RE = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]+-----")
+
+
+def text_candidates(text, file_label):
+    """[(label, value)] for a plain-text secrets file: the whole file, less
+    trailing CR/LF, is one value. A multi-line file gives one candidate per
+    line, because lines are matched one at a time (a PEM key is findable
+    only line by line). PEM BEGIN/END armour lines are skipped."""
+    text = text.rstrip("\r\n")
+    if "\n" not in text:
+        return [(f"{file_label}:(file)", text)] if keep_value(text) else []
+    out = []
+    for n, line in enumerate(text.split("\n"), 1):
+        line = line.strip()
+        if keep_value(line) and not PEM_ARMOUR_RE.fullmatch(line):
+            out.append((f"{file_label}:#{n}", line))
+    return out
+
+
+def is_text_secrets_file(path):
+    """A *.txt file whose stem, with '-' as '_', is a secret key name."""
+    stem, ext = os.path.splitext(os.path.basename(path))
+    return ext == ".txt" and is_secret_key(stem.replace("-", "_"))
+
+
 def load_candidates(args, problem, extra_re):
     """([(label, value)], files read). problem(path, reason) records a file
     that should have been read and was not."""
@@ -566,10 +597,13 @@ def load_candidates(args, problem, extra_re):
     files = []  # (path, format)
     for root, _dirs, names in os.walk(args.secrets_dir):
         files += [(os.path.join(root, f), "json") for f in names if f.endswith(".json")]
+        files += [(os.path.join(root, f), "text") for f in names
+                  if is_text_secrets_file(f)]
     if args.auto_files:
         files += [(p, fmt) for p, fmt in AUTO_FILES if os.path.isfile(p)]
     for fmt, patterns in (("json", args.extra_json), ("ini", args.extra_ini),
-                          ("env", args.extra_env), ("yaml", args.extra_yaml)):
+                          ("env", args.extra_env), ("yaml", args.extra_yaml),
+                          ("text", args.extra_text)):
         for pattern in patterns:
             matches = glob.glob(pattern)
             if not matches:
@@ -578,7 +612,8 @@ def load_candidates(args, problem, extra_re):
     parse = {"json": lambda text, path: json_candidates(json.loads(text), path, extra_re),
              "ini": lambda text, path: ini_candidates(text, path, extra_re),
              "env": lambda text, path: env_candidates(text, path, extra_re),
-             "yaml": lambda text, path: yaml_candidates(text, path, extra_re)}
+             "yaml": lambda text, path: yaml_candidates(text, path, extra_re),
+             "text": lambda text, path: text_candidates(text, path)}
     for path, fmt in sorted(set(files)):
         if fmt == "yaml" and _load_yaml is None:
             problem(path, "secrets file unreadable: PyYAML not available")
@@ -840,9 +875,12 @@ def parse_args(argv=None):
                    help="extra KEY=VALUE (.env) secrets file (glob); repeatable")
     p.add_argument("--extra-yaml", action="append", default=[],
                    help="extra YAML secrets file (glob); repeatable")
+    p.add_argument("--extra-text", action="append", default=[],
+                   help="extra plain-text whole-file secrets file (glob); repeatable")
     p.add_argument("--no-auto-files", "--no-auto-ini", dest="auto_files", action="store_false",
                    help="do not read known secrets files (zulip-secrets.conf, /opt/onyx/.env, "
-                        "Discourse app.yml)")
+                        "Discourse app.yml); *.json and *.txt secrets under the secrets dir "
+                        "are always read")
     p.add_argument("--key-regex", default=None,
                    help="extra regex for secret key names, OR-ed with the built-in one")
     p.add_argument("--agent-config", action="append", default=None,

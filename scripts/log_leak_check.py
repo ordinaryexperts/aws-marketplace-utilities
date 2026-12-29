@@ -3,7 +3,7 @@
 
 Usage: log_leak_check.py --stack NAME [--region us-east-1]
                          [--extra-json GLOB] [--extra-ini GLOB] [--extra-env GLOB]
-                         [--extra-yaml GLOB]
+                         [--extra-yaml GLOB] [--extra-text GLOB]
                          [--key-regex REGEX] [--no-journal]
                          [--timeout-minutes 10]
 
@@ -157,7 +157,7 @@ def _run(args, clients, sleep, clock):
     if targets:
         command = build_command(read_program(), remote_args(
             args.extra_json, args.extra_ini, args.key_regex, args.journal, args.extra_env,
-            args.extra_yaml))
+            args.extra_yaml, args.extra_text))
         timeout = args.timeout_minutes * 60
         resp = ssm.send_command(
             InstanceIds=targets,
@@ -213,6 +213,9 @@ def parse_args(argv=None):
                    help="extra KEY=VALUE (.env) secrets file on the instance (glob); repeatable")
     p.add_argument("--extra-yaml", action="append", default=[],
                    help="extra YAML secrets file on the instance (glob); repeatable")
+    p.add_argument("--extra-text", action="append", default=[],
+                   help="extra plain-text whole-file secrets file on the instance (glob); "
+                        "repeatable")
     p.add_argument("--key-regex", default=None,
                    help="extra regex for secret key names, OR-ed with the built-in one")
     p.add_argument("--no-journal", dest="journal", action="store_false",
