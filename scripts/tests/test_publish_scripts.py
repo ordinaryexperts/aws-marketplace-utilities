@@ -43,7 +43,15 @@ exit "${STUB_CDK_EXIT:-0}"
 
 AWS_STUB = """\
 #!/usr/bin/env bash
+# `aws s3 cp s3://... <file>` downloads $STUB_PUBLISHED (fails if unset or
+# missing); `aws s3 cp <file> s3://...` records the upload and exits
+# $STUB_AWS_EXIT.
 echo "aws $*" >> "$STUB_LOG"
+if [ "$1 $2" = "s3 cp" ] && [ "${3#s3://}" != "$3" ]; then
+    [ -n "${STUB_PUBLISHED:-}" ] && [ -f "$STUB_PUBLISHED" ] || exit 1
+    cp "$STUB_PUBLISHED" "$4"
+    exit 0
+fi
 if [ "$1 $2" = "s3 cp" ]; then cp "$3" "$STUB_UPLOADED"; fi
 exit "${STUB_AWS_EXIT:-0}"
 """
@@ -214,6 +222,63 @@ def test_upload_failure_fails_the_script(env):
     assert r.returncode != 0
     assert "upload to s3://" in r.stderr
     assert "Copied to" not in r.stdout
+
+
+PUBLISHED_URL = (
+    "https://ordinary-experts-aws-marketplace-pattern-artifacts"
+    ".s3.amazonaws.com/myapp/1.0.0/template.yaml"
+)
+PUBLISHED_S3 = "s3://ordinary-experts-aws-marketplace-pattern-artifacts/myapp/1.0.0/template.yaml"
+
+
+def test_skip_if_published_reuses_identical_template(env):
+    published = env["tmp"] / "published"
+    published.write_text(VALID_TEMPLATE)
+    r = run("publish-template.sh", env, "1.0.0",
+            SKIP_IF_PUBLISHED="1", STUB_PUBLISHED=str(published), STUB_AWS_EXIT="1")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip().endswith(f"Already published, unchanged: {PUBLISHED_URL}")
+    assert [c for c in aws_calls(env) if "--acl" in c] == []  # nothing uploaded
+    assert any(c.startswith(f"aws s3 cp {PUBLISHED_S3} ") and "--no-sign-request" in c
+               for c in aws_calls(env))
+    assert dist_files(env) == ["template.yaml"]  # temp download removed
+
+
+def test_skip_if_published_uploads_when_different(env):
+    published = env["tmp"] / "published"
+    published.write_text(VALID_TEMPLATE + "# older\n")
+    r = run("publish-template.sh", env, "1.0.0",
+            SKIP_IF_PUBLISHED="1", STUB_PUBLISHED=str(published))
+    assert r.returncode == 0, r.stderr
+    assert (env["tmp"] / "uploaded").read_text() == VALID_TEMPLATE
+    assert r.stdout.strip().endswith(f"Copied to {PUBLISHED_URL}")
+    assert dist_files(env) == ["template.yaml"]
+
+
+def test_skip_if_published_uploads_when_missing(env):
+    r = run("publish-template.sh", env, "1.0.0", SKIP_IF_PUBLISHED="1")
+    assert r.returncode == 0, r.stderr
+    assert (env["tmp"] / "uploaded").read_text() == VALID_TEMPLATE
+    assert r.stdout.strip().endswith(f"Copied to {PUBLISHED_URL}")
+
+
+def test_skip_if_published_different_and_upload_denied_fails(env):
+    published = env["tmp"] / "published"
+    published.write_text("Resources: {}\n")
+    r = run("publish-template.sh", env, "1.0.0",
+            SKIP_IF_PUBLISHED="1", STUB_PUBLISHED=str(published), STUB_AWS_EXIT="1")
+    assert r.returncode != 0
+    assert "upload to s3://" in r.stderr
+    assert "Already published" not in r.stdout
+
+
+def test_without_skip_if_published_always_uploads(env):
+    published = env["tmp"] / "published"
+    published.write_text(VALID_TEMPLATE)
+    r = run("publish-template.sh", env, "1.0.0", STUB_PUBLISHED=str(published))
+    assert r.returncode == 0, r.stderr
+    assert len(aws_calls(env)) == 1
+    assert (env["tmp"] / "uploaded").read_text() == VALID_TEMPLATE
 
 
 def test_version_from_git_describe(env):
