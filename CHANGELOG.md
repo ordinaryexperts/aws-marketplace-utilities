@@ -1,3 +1,7 @@
+# 1.16.1
+
+- scripts/publish-template.sh: `SKIP_IF_PUBLISHED=1` reuses an already-published template instead of uploading when the public copy (read anonymously) is byte-identical to the fresh synth. `marketplace-submit` runs with the prod profile, which cannot write to the artifacts bucket (it lives in the dev account); older scripts ignored the failed upload, and 1.16.0 correctly stopped on it. Publish with the dev profile first (UPGRADE.md 6.1.1), then submit. A changed or missing template is still uploaded, and an upload failure still fails the script. Tests added.
+
 # 1.16.0
 
 - packer_provisioning_scripts/debian_13_postinstall.sh: purge qemu. The Debian 13 EC2 image carries `qemu-utils` only as a dependency of `cloud-image-utils` (via `cloud-utils`, which `cloud-initramfs-growroot` depends on), and it shows up in vulnerability scans. The script now purges every installed `qemu*` package plus `cloud-image-utils`, `cloud-utils` and `cloud-initramfs-growroot` (only those that are installed, so it is a no-op otherwise), before the existing `autoremove` drops their now-unneeded dependencies (`genisoimage`, `initramfs-tools` if nothing else needs it, ...). `cloud-init` and `cloud-guest-utils` stay, so root partition growth still works (cloud-init's growpart module). The build fails if apt would remove either of those or a qemu package is still installed afterwards. Patterns pick this up by raising `SCRIPT_VERSION` in `packer/debian_13_appinstall.sh` to the release that contains it.
