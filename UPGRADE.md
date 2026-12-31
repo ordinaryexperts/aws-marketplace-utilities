@@ -564,7 +564,7 @@ The template bucket lives in `oe-patterns-dev` (account `992593896645`); the Mar
 | 6.2 Submit version to Marketplace | `make marketplace-submit AMI_ID=<id> TEMPLATE_VERSION=<v>` | `oe-patterns-prod` |
 | 6.3 Poll status | `make marketplace-status` | `oe-patterns-prod` |
 
-> **Note:** `make marketplace-submit` internally re-runs the template publish step. If the template was already published under `oe-patterns-dev` in 6.1.1, the internal re-publish under the prod profile may fail with S3 `AccessDenied` in the future — currently it happens to succeed because of account-specific IAM grants. File an upstream issue if this bites you. The safe workaround is to make sure Phase 6.1.1 has succeeded before Phase 6.2 runs; the submit step can then use the already-published template if needed.
+> **Note:** `make marketplace-submit` re-synthesizes the template and, from devenv `:2.8.9`, reuses the copy published in 6.1.1 when it is byte-identical; it only uploads when the template is missing or changed. The prod profile cannot write to the artifacts bucket, so run 6.1.1 under `oe-patterns-dev` first. Older images ignored the failed upload, and `:2.8.8` stops with S3 `AccessDenied`.
 
 ### 6.1 Validate product metadata
 
