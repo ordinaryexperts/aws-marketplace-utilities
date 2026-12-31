@@ -12,7 +12,8 @@
 # Nothing is uploaded unless `cdk synth` succeeds and its output passes
 # cfn_template_check.py (not empty, valid YAML/JSON, non-empty Resources, and
 # the parameters named in REQUIRE_PARAMETERS, space-separated, if set). The
-# checked template is left in dist/template.yaml.
+# checked template is left in dist/template.yaml. With SKIP_IF_PUBLISHED=1 an
+# already-published, byte-identical template is reused instead of uploaded.
 #
 # Canonical copy: aws-marketplace-utilities/scripts/. The devenv image bundles
 # a copy in /scripts; keep them in sync.
@@ -104,8 +105,27 @@ chmod 644 "$SYNTH_OUT"
 mv "$SYNTH_OUT" "$TEMPLATE"
 trap - EXIT
 
-aws s3 cp "$TEMPLATE" \
-    "s3://$BUCKET/$PATTERN/$VERSION/template.yaml" \
-    --acl public-read \
-    || die "upload to s3://$BUCKET/$PATTERN/$VERSION/template.yaml failed"
-echo "Copied to https://$BUCKET.s3.amazonaws.com/$PATTERN/$VERSION/template.yaml"
+DEST="s3://$BUCKET/$PATTERN/$VERSION/template.yaml"
+URL="https://$BUCKET.s3.amazonaws.com/$PATTERN/$VERSION/template.yaml"
+
+# SKIP_IF_PUBLISHED=1: if the public copy is byte-identical to this synth,
+# use it and upload nothing. marketplace-submit runs with prod credentials,
+# which cannot write to the artifacts bucket (it lives in the dev account),
+# so the template is published under dev first and the submit reuses it.
+# The public copy is read anonymously, the way Marketplace and customers
+# read it.
+if [ "${SKIP_IF_PUBLISHED:-}" = "1" ]; then
+    PUBLISHED="$(mktemp "$CODE_DIR/dist/published.yaml.XXXXXX")"
+    trap 'rm -f "$PUBLISHED"' EXIT
+    if aws s3 cp "$DEST" "$PUBLISHED" --no-sign-request --only-show-errors 2>/dev/null \
+            && cmp -s "$TEMPLATE" "$PUBLISHED"; then
+        echo "Already published, unchanged: $URL"
+        exit 0
+    fi
+    rm -f "$PUBLISHED"
+    trap - EXIT
+fi
+
+aws s3 cp "$TEMPLATE" "$DEST" --acl public-read \
+    || die "upload to $DEST failed"
+echo "Copied to $URL"
