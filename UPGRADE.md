@@ -296,39 +296,6 @@ Expected: clean synth with the new AMI ID.
 
 > **Note:** The prod AMI build happens later, as a Phase 6 prerequisite. Same packer invocation, different profile — and you'll re-update `AMI_ID` to the prod AMI before `marketplace-submit`.
 
-### 3.2 Capture the new AMI ID
-
-The successful build prints lines like:
-
-```
---> amazon-ebs: AMIs were created:
-us-east-1: ami-0827c962454fe7bc0
-```
-
-Or at the bottom:
-
-```
-AMI_ID="ami-0827c962454fe7bc0"
-```
-
-### 3.3 Update the CDK stack
-
-Edit `cdk/<app>/<app>_stack.py`. Find the `AMI_ID=` constant near the top:
-
-```python
-AMI_ID="ami-0827c962454fe7bc0" # ordinary-experts-patterns-<app>-<version>
-```
-
-Update both the ID and the trailing comment.
-
-### 3.4 Verify synth still passes
-
-```bash
-make synth
-```
-
-Expected: clean synth with the new AMI ID.
-
 ## Phase 4: Integration test
 
 **Success criterion:** Dev stack deploys successfully, the log leak check exits 0, basic smoke tests pass, manual verification approved, then `make test-main` taskcat run completes with `CREATE_COMPLETE` in all regions.
