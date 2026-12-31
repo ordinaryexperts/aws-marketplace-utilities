@@ -42,7 +42,7 @@ Do NOT use this doc for:
 6. **Marketplace submission** — build prod AMI, submit new version via AWS Marketplace Catalog API; wait for SUCCEEDED
 7. **Finalize release** — merge release branch, tag, push; restore dev AMI on `develop`
 8. **Terraform module bump** — update companion `terraform-aws-marketplace-oe-patterns-<app>` module with new template URL; `terraform test`; release
-9. **Refresh patterns dashboard** — update `ordinaryexperts/patterns-dashboard` so cross-pattern view picks up new versions, FOSS drift, and current subscriber/usage counts
+9. **Refresh patterns dashboard** — update `ordinaryexperts/patterns-dashboard` so cross-pattern view picks up new versions, FOSS drift, and current subscriber/usage counts; regenerate the agent catalog (deploy guides, `llms.txt`, `catalog.json`, skill references)
 10. **Marketing materials** — generate blog post, LinkedIn post, YouTube script drafts
 
 **Why Phase 7 is separate from Phase 6:** If Marketplace submission fails after you've already merged the release branch and pushed the tag, you have to back out published commits. Keep the release branch open through Phase 6.
@@ -295,39 +295,6 @@ make synth
 Expected: clean synth with the new AMI ID.
 
 > **Note:** The prod AMI build happens later, as a Phase 6 prerequisite. Same packer invocation, different profile — and you'll re-update `AMI_ID` to the prod AMI before `marketplace-submit`.
-
-### 3.2 Capture the new AMI ID
-
-The successful build prints lines like:
-
-```
---> amazon-ebs: AMIs were created:
-us-east-1: ami-0827c962454fe7bc0
-```
-
-Or at the bottom:
-
-```
-AMI_ID="ami-0827c962454fe7bc0"
-```
-
-### 3.3 Update the CDK stack
-
-Edit `cdk/<app>/<app>_stack.py`. Find the `AMI_ID=` constant near the top:
-
-```python
-AMI_ID="ami-0827c962454fe7bc0" # ordinary-experts-patterns-<app>-<version>
-```
-
-Update both the ID and the trailing comment.
-
-### 3.4 Verify synth still passes
-
-```bash
-make synth
-```
-
-Expected: clean synth with the new AMI ID.
 
 ## Phase 4: Integration test
 
@@ -807,6 +774,28 @@ git push origin main
 
 If something looks wrong (e.g. the script picked up a pre-release tag as `foss_latest_version`), fix the relevant manual field in `patterns.yml`, re-run, then commit.
 
+### 9.4 Regenerate the agent catalog
+
+AI agents read our deploy guides (`fossoncloud.com/deploy/<product>/`, `/llms.txt`, `/catalog.json`) and the `deploy-foss-on-aws` skill in `ordinaryexperts/fossoncloud-agent-skills`. All of them are generated from one catalog, so regenerate it after every release. Phase 8 must be done first, because the catalog reads the Terraform module's Marketplace template URL.
+
+The builder writes into the `fossoncloud-agent-skills` checkout (which commits on `main`) and into a website checkout. The website checkout may hold someone's uncommitted work, so give the builder a worktree on a feature branch from `develop`:
+
+```bash
+cd ../fossoncloud-agent-skills && git checkout main && git pull --ff-only
+cd ../fossoncloud-website && git fetch origin
+git worktree add -b feature/agent-catalog-<pattern>-<version> ../.wt-website-catalog origin/develop
+cd ../patterns-dashboard
+python3 scripts/build_agent_catalog.py --website ../.wt-website-catalog   # fails loudly if anything is missing or stale
+git add catalog.yaml && git commit -m "Regenerate catalog.yaml for <pattern> <version>" && git push origin main
+cd ../fossoncloud-agent-skills
+git add skills/deploy-foss-on-aws/references && git commit -m "Regenerate <pattern> reference for <version>" && git push origin main
+cd ../.wt-website-catalog
+git add data/catalog.json assets/deploy && git commit -m "Regenerate agent catalog for <pattern> <version>"
+git push -u origin HEAD
+```
+
+The website deploys when `main` is pushed: CodePipeline in the `fossoncloud-prod` account runs `./build`, copies `public/` to S3 and invalidates CloudFront. To publish, merge the feature branch into `develop` and cut a website release with git-flow. Hugo leaves root-owned `public/` and `resources/` in the worktree; remove them with `docker run --rm -v "$PWD":/w alpine rm -rf /w/public /w/resources` before `git worktree remove`.
+
 ## Phase 10: Generate marketing materials
 
 **Success criterion:** Drafts of a blog post, LinkedIn post, and YouTube script are written to `dist/content/` for human review, polishing, and publishing.
@@ -819,7 +808,7 @@ This phase automates the "now announce it" step after a pattern ships. Inputs ar
 | `dist/content/linkedin-post.md` | LinkedIn post linking to the blog | 150-300 words |
 | `dist/content/youtube-script.md` | 3-5 min video script + shot list (cold open, provisioning demo, feature walkthrough, CTA) | ~500 words + annotations |
 
-### 9.1 Run the generator
+### 10.1 Run the generator
 
 ```bash
 AWS_PROFILE=oe-patterns-dev make release-content TEMPLATE_VERSION=<new-version>
@@ -831,11 +820,11 @@ The generator:
 - Fetches upstream release notes (via `gh release view` for GitHub-released projects, or Docker Hub/Meta/release-page scrape for others — per upstream convention)
 - Calls an LLM to summarize feature changes and draft each artifact
 
-### 9.2 Review and polish
+### 10.2 Review and polish
 
 Treat generated files as drafts. Edit for voice, accuracy, and brand fit. Add screenshots as needed for the blog post. The YouTube script's shot list tells you what to click during the provisioning demo — rehearse it once before recording.
 
-### 9.3 Publish
+### 10.3 Publish
 
 - **Blog:** commit the polished `.md` to the fossoncloud.com repo.
 - **LinkedIn:** post manually from the FOSSonCloud company page.
