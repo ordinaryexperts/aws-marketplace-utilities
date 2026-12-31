@@ -495,7 +495,7 @@ This phase uses the AWS Marketplace Catalog API via `scripts/marketplace.py` (sh
   - `product_id` — the AWS Marketplace product identifier (from the Management Portal). Older products use UUID format (e.g. `d0a98067-9a26-440a-858e-00193a953934`), newer products use the `prod-*` format (e.g. `prod-xytpfnlptgpg6`). Both work with `marketplace.py`.
   - `ami_access_role_arn` — IAM role that lets Marketplace read the AMI. **Use `arn:aws:iam::879777583535:role/AWSMarketplaceAMIScanning`** — this is the role with the AWS-managed `AWSMarketplaceAmiIngestion` policy attached. Do **not** use `arn:aws:iam::879777583535:role/AwsMarketplaceAmiIngestion`; its inline policy is incomplete and causes `IMAGE_ACCESS_EXCEPTION`.
   - `ami_parameter_pattern` — e.g. `AsgAmiIdv{version}` (version with dots stripped)
-  - `template_bucket`, `template_pattern` — where the CFN template is published. See "Known upstream issue" below: `template_bucket` is currently ignored by `publish-template.sh` — the hardcoded value `ordinary-experts-aws-marketplace-pattern-artifacts` is used.
+  - `template_bucket`, `template_pattern` — where the CFN template is published. Honored by `publish-template.sh` / `publish-diagram.sh` from devenv `:2.8.3` (older images ignore `template_bucket`; see "Known upstream issues" below).
   - `include_standalone_ami` — usually `false` for CFN-based products
   - OS metadata: `operating_system`, `operating_system_version`, `username`
   - `recommended_instance_type`, `usage_instructions`
@@ -582,7 +582,9 @@ Expected: confirms the product exists and required metadata (title, descriptions
 AWS_PROFILE=oe-patterns-dev make publish TEMPLATE_VERSION=<new-pattern-version>
 ```
 
-Uploads `dist/template.yaml` to `s3://ordinary-experts-aws-marketplace-pattern-artifacts/<pattern>/<version>/template.yaml` with `--acl public-read` so AWS Marketplace can fetch it.
+Runs `cdk synth` into `dist/template.yaml` and uploads it to `s3://<template_bucket>/<template_pattern>/<version>/template.yaml` with `--acl public-read` so AWS Marketplace can fetch it.
+
+> **The script fails before uploading anything if the template is bad** (devenv image with `cfn_template_check.py`, the release after `:2.8.7`; pin it once released). It exits non-zero when `cdk synth` fails, when the output is empty, is not valid YAML/JSON, or has no non-empty `Resources` section, when the version is empty (`git describe` failed and no `TEMPLATE_VERSION`), when `marketplace_config.yaml` cannot be parsed, or when the upload itself fails. A failed synth leaves the previous `dist/template.yaml` in place. Older images exit 0 and print `Copied to ...` in all of these cases, including after uploading an empty `template.yaml`: with an older image, open the printed URL and check it is the full template before submitting. `make publish-diagram` likewise refuses a missing, empty or non-PNG `diagram.png`.
 
 Verify the URL responds: `curl -sI https://ordinary-experts-aws-marketplace-pattern-artifacts.s3.amazonaws.com/<pattern>/<version>/template.yaml` should be `HTTP/1.1 200 OK`.
 
@@ -606,7 +608,7 @@ AWS_PROFILE=oe-patterns-prod make marketplace-submit \
 
 This command:
 1. Validates the CloudFormation template contains the expected AMI parameter
-2. Re-publishes the template to S3 (may be a no-op if 6.1.1 already did it)
+2. Re-publishes the template to S3 (may be a no-op if 6.1.1 already did it). With the devenv image after `:2.8.7`, the re-synthesized template must pass the same checks as 6.1.1 and still declare the AMI parameter, or nothing is uploaded and no changeset is started.
 3. Parses release notes for `<new-pattern-version>` from `CHANGELOG.md`
 4. Starts a Marketplace Catalog changeset
 
@@ -1038,3 +1040,5 @@ Track these so pattern upgrades don't get surprised. Several are tied to specifi
 5. **~~`scripts/marketplace.py validate` logo check in wrong place.~~** *Fixed in devenv `:2.8.2`.* Older images check `Description.LogoUrl` instead of `PromotionalResources.LogoUrl` and report a false-positive "missing logo."
 
 6. **`scripts/marketplace.py submit` re-publishes the template internally.** If Phase 6.1.1 already ran under `oe-patterns-dev`, 6.2 re-runs the upload under `oe-patterns-prod`. Whether this succeeds depends on account-specific IAM grants — there is no cross-account bucket policy currently in place. Fix-forward: either skip the internal publish when a `--skip-publish` flag is passed, or change the Phase 6 workflow so template publishing lives only in 6.1.1 and submit references the already-published URL.
+
+7. **~~`scripts/publish-template.sh` could upload an empty template and report success.~~** *Fixed in the devenv release after `:2.8.7`* (canonical scripts and tests now in this repo: `scripts/publish-template.sh`, `scripts/publish-diagram.sh`, `scripts/cfn_template_check.py`). The script had no `set -e`, ignored `cdk synth`'s exit status (`cdk synth > dist/template.yaml` truncates the file first, so a failed synth left it empty), and ended with `echo "Copied to ..."`, so it exited 0 even when the upload failed. `marketplace.py submit` trusted that exit status and put the URL in the changeset. Older images still behave this way.
