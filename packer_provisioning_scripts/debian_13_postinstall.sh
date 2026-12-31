@@ -40,6 +40,28 @@ if [ ! "$IN_DOCKER" = true ]; then
 fi
 rm -rf /var/lib/amazon/ssm/i-* /var/lib/amazon/ssm/ipc
 
+# Purge qemu. The Debian 13 EC2 image carries qemu-utils only because cloud-image-utils
+# depends on it (cloud-localds, mount-image-callback: workstation tools for building seed and
+# disk images), pulled in by the cloud-utils metapackage that cloud-initramfs-growroot depends
+# on. Nothing on a pattern instance uses qemu, and it is a large source of scanner findings.
+# Root partition growth still happens at first boot: cloud-init's growpart module uses growpart
+# from cloud-guest-utils, which stays. The removal runs before the autoremove below, which then
+# drops the dependencies only these packages needed (genisoimage, ...).
+# Only packages that are installed are named, so this is a no-op on an image without them.
+mapfile -t PURGE_PKGS < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' \
+        'qemu*' cloud-image-utils cloud-utils cloud-initramfs-growroot 2>/dev/null \
+    | awk '$1 ~ /^.i$/ {print $2}')
+if [ "${#PURGE_PKGS[@]}" -gt 0 ]; then
+    # refuse to proceed if apt would also take out cloud-init or growpart
+    if $APT --simulate purge "${PURGE_PKGS[@]}" | grep -E '^Remv (cloud-init|cloud-guest-utils) '; then
+        echo "ERROR: purging qemu would remove cloud-init or cloud-guest-utils"; exit 1
+    fi
+    $APT purge "${PURGE_PKGS[@]}"
+fi
+if dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'qemu*' 2>/dev/null | grep -q '^.i'; then
+    echo "ERROR: a qemu package is still installed"; exit 1
+fi
+
 # apt cleanup. Keep the package lists (Ubuntu script ended with `apt-get update` too):
 # Consul's first-boot ansible runs `apt: state=latest`.
 # Purge superseded kernel images. autoremove always keeps the running (build-time) kernel,
