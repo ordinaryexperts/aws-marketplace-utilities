@@ -379,7 +379,7 @@ The `test-integration` target runs pytest + playwright against the deployed dev 
 Report the deployed URL to the user and pause for approval:
 
 - Open the site in a browser and confirm it renders correctly.
-- Register the initial admin account (per `usage_instructions` in `marketplace_config.yaml`).
+- Sign in as the initial admin, following `usage_instructions` in `marketplace_config.yaml`. Patterns that create the admin at first boot (for example Open WebUI from 1.5.0, whose admin password is in the stack's `<stack name>/admin/secret` secret) need no registration: sign in with that generated secret. The person verifying reads it in the Secrets Manager console; an agent never reads its value (no `get-secret-value`) and checks the admin login on the instance over SSM, printing only the HTTP status. Patterns without a generated admin still register the first account per `usage_instructions`.
 - Walk through the primary user flow (post a toot, start a meeting, open a forum topic, etc.).
 - Check for regressions against the prior version's key features.
 
